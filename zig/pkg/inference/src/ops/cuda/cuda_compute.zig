@@ -62,7 +62,6 @@ const debertaDisentangledAttentionPacked = deberta_family.debertaDisentangledAtt
 const debertaDisentangledAttentionBackwardPacked = deberta_family.debertaDisentangledAttentionBackwardPacked;
 const embeddingGemma2Projection = embedding_gemma2_family.embeddingGemma2Projection;
 const embeddingGemma2Attention = embedding_gemma2_family.embeddingGemma2Attention;
-const runEmbeddingGemma2VisionTowerImpl = embedding_gemma2_family.runEmbeddingGemma2VisionTowerImpl;
 const sdpaEmbeddingGemma2Vision = embedding_gemma2_family.sdpaEmbeddingGemma2Vision;
 const cachedFlorenceImageProjectionTransposedF32 = florence_family.cachedFlorenceImageProjectionTransposedF32;
 const florenceVisionTailSourcesOp = florence_family.florenceVisionTailSourcesOp;
@@ -2893,6 +2892,55 @@ pub const CudaCompute = struct {
         return output.intoTensor();
     }
 
+    /// `residual + linear(attention(q, k, v))` for a vision encoder block
+    /// whose rotary pass left F16 keys and values (`splitRotaryQkvF16Kv`) and
+    /// whose biased projections take the vendor bias epilogue
+    /// (`bf16BiasEpilogue`): the long F16 key/value tiles write their rows as
+    /// BF16 (`launchAttentionTilesLongF16KvBf16Out`), the output projection
+    /// reads them directly (`matmulBf16WeightBiasF32Out`), and the residual
+    /// is added by the ordinary elementwise add. The separate nodes wrote the
+    /// attention rows in F32 and staged them to BF16 in another pass. The
+    /// tower's output is not bit for bit the separate nodes' (the GB10's
+    /// vendor GEMM does not give the same bits for the two routes' inputs);
+    /// the Qwen3-VL image scores stay as close to the BF16 oracle or closer
+    /// (1 image max |d| 0.0022 -> 0.0016, 8 images 0.0325 both). Declines
+    /// (the nodes run as recorded) for F32 keys, pages under the long
+    /// schedule's key count, other widths, or without the bias epilogue.
+    pub fn visionAttentionOutputResidual(cb: *const ops.ComputeBackend, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq: usize, heads: usize, dim: usize, weight_ct: CT, bias_ct: CT, residual_ct: CT, rows: usize, hidden: usize) !?CT {
+        if (!owns(cb)) return null;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.resident_training_cache or
+            self.lazy_host_store != null or self.cublaslt == null or !bf16BiasEpilogue(self, rows, hidden, hidden)) return null;
+        const q = tensorFromCt(q_ct);
+        const k = tensorFromCt(k_ct);
+        const v = tensorFromCt(v_ct);
+        const weight = tensorFromCt(weight_ct);
+        const bias = tensorFromCt(bias_ct);
+        const residual = tensorFromCt(residual_ct);
+        if (q.dtype != .f32 or q.quant_type != null or k.dtype != .f16 or v.dtype != .f16 or k.quant_type != null or v.quant_type != null) return null;
+        if (!isBf16Weight(weight) or weight.quant_type != null or bias.dtype != .f32 or residual.dtype != .f32 or residual.quant_type != null) return null;
+        for ([_]*const CudaTensor{ q, k, v, weight, bias, residual }) |t| if (t.strict_resident_training) return null;
+        if (dim == 0 or heads * dim != hidden or batch * seq != rows or seq < @import("../../tile/attention_unmasked.zig").tile_long_min_keys) return null;
+        const count = try checkedMul(rows, hidden);
+        if (q.elem_count != count or k.elem_count != count or v.elem_count != count or residual.elem_count != count or
+            weight.elem_count != try checkedMul(hidden, hidden) or bias.elem_count != hidden) return null;
+        if (self.kernels.attention_tiles_long_f16kv_bf16out_d64_token_major == null) return null;
+        var staged = try allocOperationScratch(self, try checkedMul(count, 2));
+        defer releaseDeviceBuffer(self, &staged);
+        var output = try OwnedF32Output.alloc2(self, rows, hidden, count);
+        defer output.deinit();
+        if (!try self.kernels.launchAttentionTilesLongF16KvBf16Out(&self.ctx, staged, q.buffer, k.buffer, v.buffer, batch, seq, heads, dim, 1.0 / @sqrt(@as(f32, @floatFromInt(dim))))) return null;
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        self.stats.launch_qwen3vl_vision_attention += 1;
+        self.stats.attention_tiles_f16_launches += 1;
+        self.stats.launch_attention += 1;
+        try self.cublaslt.?.matmulBf16WeightBiasF32Out(&self.ctx, output.buffer, staged, weight.buffer, bias.buffer, cublasLtWorkspace(self), rows, hidden, hidden);
+        self.lighton.vision_bias_epilogue_calls += 1;
+        const projected = output.intoTensor();
+        defer freeTensor(self, projected);
+        return try binaryElementwise(self, residual_ct, projected, .add);
+    }
+
     pub fn allocLightOnF32Tensor(self: *CudaCompute, rows: usize, width: usize, destination: ?buffer_mod.DeviceBuffer) !CT {
         const count = try checkedMul(rows, width);
         const bytes = try checkedMul(count, @sizeOf(f32));
@@ -3432,6 +3480,18 @@ pub const CudaCompute = struct {
     /// whose outputs were validated with it.
     tf32_projections: bool = false,
     fused_residual_layer_norm: bool = false,
+    /// `relativeShiftAttention` runs on token-major operands
+    /// (`relativeShiftAttentionF32Op`) instead of declining to the model's
+    /// head-major tiles. Set by a model runtime whose outputs were validated
+    /// with it.
+    token_major_relative_attention: bool = false,
+    /// The conformer convolution routes: a 1x1, stride-one, unpadded,
+    /// ungrouped `conv2d` over NCHW is a channel-major F32 GEMM
+    /// (`pointwiseConv2dVendor`) instead of the direct convolution, and
+    /// `convReluDepthwise2d` / `gatedDepthwiseSilu` run their fused programs
+    /// (the last two are bit-identical to their unfused chains). Set by a
+    /// model runtime whose outputs were validated with them.
+    pointwise_conv_vendor: bool = false,
     gliner: gliner_family.State = .{},
     decider: decider_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
@@ -3473,6 +3533,7 @@ pub const CudaCompute = struct {
     ctx: context_mod.CudaContext,
     scalar_clamp_kernel: @import("scalar_clamp.zig").Kernel = .{},
     relative_score_softmax: RelativeScoreSoftmax = .{},
+    convolution_fused: ConvolutionFused = .{},
     /// Greedy transducer decoding (`transducer_core.zig`), loaded on first use.
     transducer_step: @import("transducer_core.zig").Program = .{},
     relative_score_softmax_launches: u64 = 0,
@@ -3748,8 +3809,6 @@ pub const CudaCompute = struct {
     constant_policy: ?@import("video_cache_budget.zig").Admission = null,
     resident_catalog_names: std.StringHashMapUnmanaged(*const LightOnNormRecord) = .empty,
     cache_retirement_pending: std.atomic.Value(usize) = .init(0),
-    audio_plans: @import("audio_execution_plan.zig").Cache = .{},
-    audio_execution_active: bool = false,
     execution_scope: ?*@import("../../execution/stream_workspace.zig").Scope = null,
 
     audio_arena_executes: u64 = 0,
@@ -3936,6 +3995,17 @@ pub const CudaCompute = struct {
         return self.embeddingGemma2Bf16WeightStorage(try self.embeddingGemma2Weight(name));
     }
 
+    /// Give an F32 EmbeddingGemma 2 weight its BF16 mirror, so that
+    /// `linearNoBias` over several rows takes the BF16 tensor-core GEMM (the
+    /// media towers' projections). A no-op for other backends and weights
+    /// already in BF16; the caller keeps `weight`.
+    pub fn ensureEmbeddingGemma2Bf16Mirror(cb: *const ops.ComputeBackend, weight: CT) !void {
+        if (cb.kind() != .cuda or cb.vtable.wraps) return;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.capability_profile != .embedding_gemma2) return;
+        _ = try self.embeddingGemma2Bf16WeightStorage(tensorFromCt(weight));
+    }
+
     fn embeddingGemma2Bf16WeightStorage(self: *CudaCompute, lookup: *CudaTensor) !buffer_mod.DeviceBuffer {
         const tensor = lookup.resident_parent orelse lookup;
         if (tensor.dtype == .bf16) return tensor.buffer;
@@ -4110,7 +4180,7 @@ pub const CudaCompute = struct {
     }
 
     fn surrenderIdleOcrBuffers(self: *CudaCompute, controller: *@import("../../runtime/tier/memory.zig").AdmissionController, current: CacheCleanup) !bool {
-        if (self.capability_profile != .lightonocr3 or self.ctx.prepared_cache_funding != null or self.run_budget != null or self.execution_scope != null or self.audio_execution_active or
+        if (self.capability_profile != .lightonocr3 or self.ctx.prepared_cache_funding != null or self.run_budget != null or self.execution_scope != null or
             self.lighton.burst_readback.busy or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
         if (self.ocr_retained_cache_quota != .prepared) return false;
         const lease = self.ocr_retained_cache_quota.peek() orelse return false;
@@ -4185,7 +4255,18 @@ pub const CudaCompute = struct {
             }
             return error.UnpreparedCacheAdmission;
         }
-        if (!current.outside_execution) return error.UnpreparedCacheAdmission;
+        if (!current.outside_execution) {
+            // The Decider's readouts bound their temporaries per request
+            // (`prepareReadoutBatch`, `request_high_water`); a request that
+            // brings no prepared funding declines the optional retention.
+            if (!self.decider.cuda) return error.UnpreparedCacheAdmission;
+            self.lockConstantMetadata();
+            self.ocr_retention_configured = true;
+            self.ocr_temp_cache_budget_bytes = 0;
+            self.ocr_deferred_free_budget_bytes = 0;
+            self.unlockConstantMetadata();
+            return;
+        }
         // Historical unmanaged outside-execution API keeps its availability and
         // pressure-halving policy. Accepted managed callers use the cold token.
         var step: usize = 0;
@@ -4219,7 +4300,11 @@ pub const CudaCompute = struct {
     pub fn configureCacheAdmissionWithCleanup(self: *CudaCompute, admission: ?@import("video_cache_budget.zig").Admission, current: CacheCleanup) !void {
         // Validate all cold publication requirements BEFORE policy mutation,
         // stream waits, cache destruction, or supplier-visible ownership moves.
+        // A Decider request without prepared funding (text generation
+        // through the generate scheduler) keeps no retained OCR cache:
+        // `configureOcrRetainedCache` declines retention for it.
         if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null and !current.outside_execution and
+            !(self.decider.cuda and self.ctx.prepared_cache_funding == null) and
             (!sameCacheAdmission(self.constant_policy, admission) or !self.ocr_retained_cache_quota.hasLease()))
         {
             const funding = self.ctx.prepared_cache_funding orelse return error.UnpreparedCacheAdmission;
@@ -4321,7 +4406,7 @@ pub const CudaCompute = struct {
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.shared_operation_owner != null or self.run_budget != null) return error.UnsupportedEmbeddingStage;
         if (self.cacheRetirementPending()) return error.QueueFull;
-        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.execution_scope != null or self.audio_execution_active or self.lighton.burst_readback.busy) return error.EmbeddingStageBusy;
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.execution_scope != null or self.lighton.burst_readback.busy) return error.EmbeddingStageBusy;
         // A raw SDK capture need not have passed our debug-flag publisher.
         // Unknown query support cannot certify an idle stream for allocation,
         // event operations or synchronization at this ownership handoff.
@@ -4510,7 +4595,6 @@ pub const CudaCompute = struct {
         resize: Resize = .{},
         execution: Execution = .{},
         decoder: Decoder = .{},
-        audio_plans: @import("audio_execution_plan.zig").Cache = .{},
         state: enum { prepared, detached, finished } = .prepared,
 
         pub fn prepare(requirements: Requirements, model: *Session.ModelLifetime, old_domain: ?*const Pin) !*CacheRetirement {
@@ -4597,8 +4681,6 @@ pub const CudaCompute = struct {
                 expected.embedding_gemma2.constants.clearRetainingCapacity();
                 expected.embedding_gemma2.constant_generation +%= 1;
                 expected.unlockConstantMetadata();
-                self.audio_plans = expected.audio_plans;
-                expected.audio_plans = .{};
             }
             self.compute = expected;
             self.payload_allocator = expected.allocator;
@@ -4631,9 +4713,6 @@ pub const CudaCompute = struct {
             self.compute = null;
             self.payload_allocator = null;
             self.state = .finished;
-            // Pure plan metadata has no SDK/context borrow. Discharge only
-            // AFTER the pending capture veto clears and all real lanes ended.
-            try self.audio_plans.clearWithCleanup(.{ .outside_execution = true });
             // Only process metadata, pure domains and original opaque quota
             // tokens remain beyond this point. Reentrant suppliers see neither
             // a numerical gate nor a pending-acquire veto.
@@ -4715,15 +4794,6 @@ pub const CudaCompute = struct {
             leases += try CacheRetirement.leaseWord(&hash, arena.outputLease(), &controller);
         }
         if (selection.full()) {
-            CacheRetirement.word(&hash, expected.audio_plans.clock);
-            for (expected.audio_plans.entries) |entry| {
-                hash.update(std.mem.asBytes(&entry.key));
-                CacheRetirement.word(&hash, entry.stamp);
-                CacheRetirement.word(&hash, @intFromBool(entry.warmed));
-                CacheRetirement.word(&hash, @intFromBool(entry.disabled));
-                CacheRetirement.word(&hash, if (entry.owner) |value| @intFromBool(value.managed) else 0);
-                CacheRetirement.word(&hash, if (entry.owner) |value| @intFromPtr(value) else 0);
-            }
             var packed_entries = expected.embedding_gemma2.execution.weights.iterator();
             while (packed_entries.next()) |entry| {
                 hash.update(entry.key_ptr.*);
@@ -4763,7 +4833,6 @@ pub const CudaCompute = struct {
     /// producer or refund here; raced cache population retries outside lanes.
     pub fn installEmptyEmbeddingGemma2Policy(cb: *const ops.ComputeBackend, expected: *CudaCompute, desired: ?@import("video_cache_budget.zig").Admission) !void {
         const snapshot = try cacheRetirementRequirements(cb, expected, .all);
-        if (expected.audio_plans.clock != 0) return error.CachePolicyNotEmpty;
         if (snapshot.lease_slots != 0 or snapshot.constant_slots != 0 or expected.embedding_gemma2.execution.weights.count() != 0 or expected.embedding_gemma2.resize.next_plan != 0 or expected.embedding_gemma2.execution.next_arena != 0 or expected.ctx.video_decoder_cache != null) return error.CachePolicyNotEmpty;
         for (expected.embedding_gemma2.resize.sources) |source| if (source.host.ptr != null or source.event != null) return error.CachePolicyNotEmpty;
         for (expected.embedding_gemma2.execution.arenas) |arena| {
@@ -4809,12 +4878,6 @@ pub const CudaCompute = struct {
     }
     fn cacheRequestState(self: *CudaCompute, request: CacheFunding.Request) !CacheRequestState {
         switch (request) {
-            .audio_learning => |value| {
-                if (self.audio_plans.availableFor(value.key)) |entry| {
-                    if (entry.owner) |owner| if (owner.managed) return .{};
-                } else if (!value.declared_cold) return .{};
-                return .{ .miss = true, .amounts = .{ .host_scratch_bytes = @sizeOf(@import("audio_execution_plan.zig").Owner) } };
-            },
             .decoder => |sequence| {
                 const bytes = try sequence.bytes();
                 if (@import("video.zig").cachedSequenceMatches(&self.ctx, sequence)) {
@@ -5035,16 +5098,6 @@ pub const CudaCompute = struct {
 
         try funding.bind(epoch);
         errdefer funding.unbind();
-        // A standalone warm plan may enter managed serving later. Attach
-        // custody to its existing backing without copying the event table.
-        for (funding.entries) |*entry| if (funding.audioLearningReady(entry)) {
-            const cached = expected.audio_plans.availableFor(entry.request.audio_learning.key) orelse continue;
-            const owner = cached.owner orelse continue;
-            if (owner.managed) continue;
-            var token = try funding.take(entry.request, .{ .host_scratch_bytes = @sizeOf(@import("audio_execution_plan.zig").Owner) });
-            errdefer if (token.owner != null) token.cancelBeforeSdk() catch platform.inference_process_supervisor.restartWorker();
-            try token.fundAudioLearning(owner);
-        };
         // Audio metadata publication above completes all fallible work. Every
         // raw owner/controller and the current epoch already validated before
         // ANY arm; this second walk keeps the SAME actual Model exclusion.
@@ -5231,110 +5284,6 @@ pub const CudaCompute = struct {
         return CacheFunding.Request.joinedPackedSpan(names, widths, in_dim);
     }
 
-    /// Only immutable actual uploaded weight metadata participates in the
-    /// optional derived constant declaration. Unknown/quantized sources keep
-    /// their original numerical conversion/fallback; no guessed layout credit.
-    fn audioDepthwiseCacheRequest(self: *const CudaCompute, recipe: CacheFunding.AudioRecipe, layer: usize) !?CacheFunding.Request {
-        if (!recipe.depthwise_cached) return null;
-        var logical_buffer: [128]u8 = undefined;
-        const logical = try CacheFunding.AudioRecipe.depthwiseWeightName(&logical_buffer, layer);
-        var name_buffer: [256]u8 = undefined;
-        const name = try @import("../../architectures/gemma4_hf_weights.zig").resolve(&name_buffer, logical);
-        const source = self.resident_weights.getPtr(name) orelse return null;
-        if ((source.dtype != .f32 and source.dtype != .bf16 and source.dtype != .f16) or source.quant_type != null or source.tc_quant != null or source.buffer.ptr == 0) return null;
-        const geometry = CacheFunding.AudioRecipe.depthwiseSource(source.shape, recipe.conv_kernel, recipe.hidden, true) catch return null;
-        const elements = geometry.elements;
-        if (source.elem_count != elements or source.buffer.len < try source.dtype.byteCount(elements)) return null;
-        var key: [256]u8 = undefined;
-        return try CacheFunding.Request.constantSpan(try recipe.towerKey(&key, .depthwise, layer), try checkedMul(elements, @sizeOf(f32)));
-    }
-    fn appendAudioConstant(builder: *CacheFunding.Builder, key: []const u8, elements: usize) !void {
-        try builder.add(try CacheFunding.Request.constantSpan(key, try checkedMul(elements, @sizeOf(f32))));
-    }
-    /// A single operation's mandatory scratch and its live output establish
-    /// a lower bound for the encoder. Decline only when that bound cannot fit.
-    fn audioWorkspaceLowerBoundFits(recipe: CacheFunding.AudioRecipe, segments: []const usize, rows: usize, base: AudioCacheBase) !bool {
-        if (!base.fitsArena()) return false;
-        if (!recipe.source_bf16) {
-            // The F32 FFN up projection materializes its widened activation
-            // even when clamping and SiLU are fused into its epilogue.
-            const elements = std.math.mul(usize, rows, recipe.intermediate) catch return false;
-            const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return false;
-            return bytes <= AudioPlan.limit - base.input_bytes;
-        }
-        const schedule = @import("../../execution/audio_schedule.zig");
-        const Source = @import("local_relative_source.zig");
-        if (segments.len > schedule.GroupedRows.max_clips) return error.InvalidPreparedAudioRecipe;
-        var clips: [schedule.GroupedRows.max_clips]Source.Plan = undefined;
-        const context = try schedule.attentionContextRows(recipe.chunk, recipe.context_left, recipe.context_right);
-        const spans = if (segments.len == 0) &[_]usize{rows} else segments;
-        const group = Source.planGroup(clips[0..spans.len], spans, rows, recipe.heads, recipe.hidden / recipe.heads, recipe.chunk, context, recipe.context_left) catch return false;
-        // Q, K and V are owning BF16-rounded F32 projections. All three
-        // stay live while attention writes its fourth matrix into the region.
-        const matrices = std.math.mul(usize, 4, base.output_bytes) catch return false;
-        const mandatory = std.math.add(usize, group.bytes, matrices) catch return false;
-        return mandatory <= AudioPlan.limit - base.input_bytes;
-    }
-
-    pub fn appendAudioCacheWorkload(self: *const CudaCompute, recipe: CacheFunding.AudioRecipe, builder: *CacheFunding.Builder) !void {
-        try recipe.validate();
-        if (self.capability_profile != .embedding_gemma2) return error.UnsupportedEmbeddingStage;
-        var key: [256]u8 = undefined;
-        const relative = try checkedMul(recipe.context_left, recipe.hidden);
-        try appendAudioConstant(builder, try recipe.towerKey(&key, .relative, 0), relative);
-        try appendAudioConstant(builder, try recipe.towerKey(&key, .ones, 0), recipe.output_hidden);
-        for (0..recipe.blocks) |layer| {
-            try appendAudioConstant(builder, try recipe.towerKey(&key, .query_scale, layer), recipe.hidden / recipe.heads);
-            try appendAudioConstant(builder, try recipe.towerKey(&key, .relative_key, layer), relative);
-            if (try self.audioDepthwiseCacheRequest(recipe, layer)) |request| try builder.add(request);
-            if (self.embedding_gemma2.policy.packed_projections and recipe.packed_layers & (@as(u16, 1) << @intCast(layer)) != 0) {
-                var storage: [3][128]u8 = undefined;
-                const names = try audioPackedQkvNames(&storage, layer);
-                try builder.add(try packedNamedCacheRequest(&names, &.{ recipe.hidden, recipe.hidden, recipe.hidden }, recipe.hidden));
-            }
-        }
-        if (recipe.frontend_device) {
-            if (self.embedding_gemma2.policy.audio_frontend_fused and !recipe.force_dft and !recipe.force_unfused) {
-                try appendAudioConstant(builder, try CacheFunding.AudioRecipe.frontendKey(&key, "logmel_sparse_fft512_v1", 512, 320, recipe.mel_bins), @import("../../architectures/audio_logmel_plan.zig").size);
-            } else {
-                try appendAudioConstant(builder, try CacheFunding.AudioRecipe.frontendKey(&key, "window", 512, 320, recipe.mel_bins), 320);
-                if (!recipe.force_dft and (self.embedding_gemma2.policy.audio_fft or self.embedding_gemma2.policy.audio_frontend_fused))
-                    try appendAudioConstant(builder, try CacheFunding.AudioRecipe.frontendKey(&key, "fft512_twiddles", 512, 320, recipe.mel_bins), 512);
-                if (recipe.force_dft or !self.embedding_gemma2.policy.audio_fft)
-                    try appendAudioConstant(builder, try CacheFunding.AudioRecipe.frontendKey(&key, "basis", 512, 320, recipe.mel_bins), 2 * 257 * 320);
-                try appendAudioConstant(builder, try CacheFunding.AudioRecipe.frontendKey(&key, "filters", 512, 320, recipe.mel_bins), try checkedMul(257, recipe.mel_bins));
-            }
-        }
-        const audio_schedule = @import("../../execution/audio_schedule.zig");
-        if (!recipe.allowsCudaAudioGraph() or !self.embedding_gemma2.policy.audio_graph) return;
-        const grouping = try recipe.groupedRows();
-        const segments = grouping.spans[0..recipe.count];
-        const rows = grouping.total;
-        const Inputs = audio_schedule.ExecutionInputs;
-        var shapes: [Inputs.count][2]i64 = undefined;
-        const inputs = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-        const execution_key = recipe.key(recipe.dispatchSegments(&grouping), 0, recipe.blocks);
-        const plan_key = if (recipe.workspace) |workspace| workspace.cacheKey(execution_key) else execution_key;
-        const base = try self.audioCacheBase(plan_key, inputs[0..Inputs.cudaCount(recipe.count)], null);
-        const existing = self.audioPlanFor(base);
-        if (existing) |entry| if (entry.executableFor(base)) |plan| {
-            if (!entry.owner.?.managed) try builder.add(.{ .audio_learning = .{ .key = base.key } });
-            try builder.add(audioArenaRequest(plan));
-            return;
-        };
-        if (!try audioWorkspaceLowerBoundFits(recipe, segments, rows, base)) return;
-        if (recipe.workspace) |workspace| {
-            if (workspace.events.len == 0) return;
-            // F32 vendor staging needs one real invocation to materialize.
-            if (!recipe.source_bf16 and (existing == null or !existing.?.warmed)) return;
-            // Seal the exact same event program before reserving either charge.
-            var preview: AudioPlan.Owner = .{ .allocator = std.heap.page_allocator };
-            preview.declare(base, workspace.events, workspace.published_slot) catch return;
-            try builder.add(.{ .audio_learning = .{ .key = base.key, .declared_cold = true } });
-            try builder.add(audioArenaRequest(preview.executable.?));
-        } else if (existing != null) try builder.add(.{ .audio_learning = .{ .key = base.key } });
-    }
-
     pub fn visionArenaRequest(self: *const CudaCompute, batch: usize, grid_x: usize, grid_y: usize, rotary: bool) !CacheFunding.Request {
         return self.visionSourceArenaRequest(batch, grid_x, grid_y, null, rotary);
     }
@@ -5387,29 +5336,6 @@ pub const CudaCompute = struct {
         const native = expected.embedding_gemma2.policy.native_vision and cuda_artifact.hasBf16WmmaCodeFor(expected.ctx.info.compute_major, expected.ctx.info.compute_minor);
         return try expected.visionSourceArenaRequest(batch, grid_x, grid_y, source_sequence, source_sequence != null or fused != null or native);
     }
-    const AudioPlan = @import("audio_execution_plan.zig");
-    const AudioCacheInput = AudioPlan.Input;
-    const AudioCacheBase = AudioPlan.Bindings;
-    const AudioInputSpan = AudioPlan.InputSpan;
-    fn audioCacheBase(self: *const CudaCompute, key: u64, inputs: []const AudioCacheInput, spans: ?[]AudioInputSpan) !AudioCacheBase {
-        var hash = std.hash.Wyhash.init(key);
-        const bits = self.embedding_gemma2.policy.arithmeticBits();
-        hash.update(std.mem.asBytes(&bits));
-        hash.update(std.mem.asBytes(&self.embedding_gemma2.execution.weight_generation));
-        hash.update(std.mem.asBytes(&self.cublaslt_workspace_scratch.buffer.ptr));
-        hash.update(std.mem.asBytes(&self.bf16_activation_scratch.buffer.ptr));
-        hash.update(std.mem.asBytes(&self.embedding_gemma2.constant_generation));
-        return AudioCacheBase.resolve(&hash, inputs, spans);
-    }
-    fn audioArenaRequest(executable: @import("audio_execution_plan.zig").Owner.Executable) CacheFunding.Request {
-        const storage = executable.storage;
-        return .{ .arena = .{ .kind = .audio, .batch = 1, .sequence = 1, .grid_x = @intCast(executable.key), .sizes = .{ storage.bytes, if (storage.external_output) storage.output.?.bytes else 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } } };
-    }
-    /// Metadata-only inspection does not create an entry or change eviction order.
-    fn audioPlanFor(self: *const CudaCompute, base: AudioCacheBase) ?*const @import("audio_execution_plan.zig").Entry {
-        if (!base.fitsArena()) return null;
-        return self.audio_plans.availableFor(base.key);
-    }
 
     /// Readout requests have no cross-request KV state. Keep idle buffers only
     /// for the current (batch, padded length, real tokens) geometry.
@@ -5421,10 +5347,6 @@ pub const CudaCompute = struct {
             self.temp_arena_planner.active or self.temp_arena_planner.ready_for_capture or
             cudaEffectiveTempSlotPeriod(self) != 0) return;
         defer beginHighWaterRequest(self);
-        if (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_RETAIN_SHAPES")) {
-            self.decider.request_shape = shape;
-            return;
-        }
         if (self.decider.request_shape) |previous| {
             if (std.mem.eql(usize, &previous, &shape)) return;
             while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -5809,7 +5731,6 @@ pub const CudaCompute = struct {
         while (projection_quotas.next()) |value| try value.quota.validateCleanup(current);
         var pair_quotas = self.lighton.gate_up_cache.valueIterator();
         while (pair_quotas.next()) |value| try value.quota.validateCleanup(current);
-        try self.audio_plans.validateCleanup(current);
         try self.embedding_gemma2.resize.validateCleanup(current);
         try self.embedding_gemma2.execution.validateCleanup(current);
         try self.validateConstantCleanup(current);
@@ -5915,7 +5836,6 @@ pub const CudaCompute = struct {
         if (self.decoder_replay_scratch.physicalBytes() != 0)
             self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         retireDecoderReplayScratch(self) catch platform.inference_process_supervisor.restartWorker();
-        self.audio_plans.clearWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
         const retained_cleanup_failed = failed: {
             self.embedding_gemma2.resize.clearWithCleanup(&self.ctx, current) catch break :failed true;
             self.embedding_gemma2.execution.clearWithCleanup(self.allocator, &self.ctx, current) catch break :failed true;
@@ -5951,6 +5871,7 @@ pub const CudaCompute = struct {
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
         self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+        self.convolution_fused.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         self.transducer_step.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("FLORENCE2 cuda_fused_attention_input_calls={d}\nFLORENCE2 cuda_fused_qkv_split_calls={d}\n", .{ self.florence.fused.attention_input_calls, self.florence.fused.split_calls });
@@ -8154,7 +8075,6 @@ pub const CudaCompute = struct {
     pub const validateEmbeddingGemma2WeightShape = embedding_gemma2_family.validateEmbeddingGemma2WeightShape;
     pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
     pub const evictEmbeddingGemma2Caches = embedding_gemma2_family.evictEmbeddingGemma2Caches;
-    pub const runEmbeddingGemma2 = embedding_gemma2_family.runEmbeddingGemma2;
     pub const florenceBartFfn = florence_family.florenceBartFfn;
     pub const florenceMlp = florence_family.florenceMlp;
     pub const florenceAppendSelfCachePair = florence_family.florenceAppendSelfCachePair;
@@ -12965,19 +12885,6 @@ fn audioPackedQkvNames(storage: *[3][128]u8, layer: usize) ![3][]const u8 {
     return names;
 }
 
-fn prepareAudioPackedWeights(self: *CudaCompute, recipe: CudaCompute.CacheFunding.AudioRecipe) !bool {
-    if (recipe.source_bf16 or !self.embedding_gemma2.policy.packed_projections or recipe.packed_layers == 0) return true;
-    const widths = [3]usize{ recipe.hidden, recipe.hidden, recipe.hidden };
-    const width = try checkedMul(recipe.hidden, widths.len);
-    for (0..recipe.blocks) |layer| {
-        if (recipe.packed_layers & (@as(u16, 1) << @intCast(layer)) == 0) continue;
-        var storage: [3][128]u8 = undefined;
-        const names = try audioPackedQkvNames(&storage, layer);
-        if (try preparePackedNamedWeights(self, &names, &widths, recipe.hidden, width) == null) return false;
-    }
-    return true;
-}
-
 pub const Bf16MatmulProgram = struct {
     arithmetic: @import("libraries.zig").MatmulArithmetic = .full_f32,
     workspace: buffer_mod.DeviceBuffer = .{},
@@ -13148,6 +13055,35 @@ fn normWarpRowsBf16Eligible(width: usize) bool {
     return width <= 1024 and width % 4 == 0;
 }
 
+/// A BF16-projection sublayer's input norm, written as the BF16 rows its
+/// GEMMs read and nothing else: bit for bit the F32 RMS norm
+/// (`launchRmsNormF32`) followed by `launchF32ToBf16`. Rows of up to 1,024
+/// values take the warp-row form (`normWarpRowsBf16`); wider rows the
+/// one-block-per-row tree (`antfly_rms_tree_bf16`: the 256-thread
+/// `antfly_row_rms_tree_inverse`, scale then weight, rounded to nearest
+/// even once), which is `antfly_rms_norm_f32`'s arithmetic at every width
+/// but its 2,560-wide register schedule. The F32 rows (four bytes a value
+/// written and read back) are never made.
+/// Rows 2,560 wide keep the F32 norm's register schedule: `f32_rows` holds
+/// its rows before the conversion (`preNormF32Scratch`).
+fn preNormRowsBf16(self: *CudaCompute, out: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, width: usize, eps: f32, warp_rows: bool, f32_rows: buffer_mod.DeviceBuffer) !void {
+    if (warp_rows) return self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, out, input, weight, rows, width, eps);
+    const values = try checkedMul(rows, width);
+    if (f32_rows.ptr != 0) {
+        try self.kernels.launchRmsNormF32(&self.ctx, f32_rows, input, weight, rows, width, eps);
+        return self.kernels.launchF32ToBf16(&self.ctx, out, f32_rows, values);
+    }
+    if (rows > std.math.maxInt(u32) or width > std.math.maxInt(u32)) return error.InvalidShape;
+    if (out.len < try checkedMul(values, 2) or input.len < try checkedMul(values, 4) or weight.len < try checkedMul(width, 4)) return error.InvalidShape;
+    try self.lighton.activation.runRms(&self.ctx, .{ out.ptr, input.ptr, weight.ptr }, @intCast(rows), @intCast(width), eps, 0);
+}
+
+/// The F32 rows `preNormRowsBf16` needs for `width` (none but at 2,560).
+fn preNormF32Scratch(self: *CudaCompute, rows: usize, width: usize, warp_rows: bool) !buffer_mod.DeviceBuffer {
+    if (warp_rows or width != 2560) return .{};
+    return allocDeviceBuffer(self, try checkedMul(try checkedMul(rows, width), @sizeOf(f32)));
+}
+
 const gated_ffn_max_chunks = 64;
 
 /// Rows per chunk for a several-thousand-row BF16-projection sublayer: a
@@ -13159,6 +13095,13 @@ const gated_ffn_max_chunks = 64;
 /// a layer run one schedule. Fewer than 4,096 rows, or weights that do not
 /// fit, run as one chunk: at 1,549 rows (the 0.6B reranker's 8 x 128 set)
 /// the chunks' launches cost more than the traffic they save.
+/// Whether `weight_bytes` of a layer's weights and a quarter-L2 row chunk fit
+/// in three quarters of L2 (`l2RowChunk`'s condition for chunking).
+pub fn l2HoldsWeights(self: *const CudaCompute, weight_bytes: usize) bool {
+    const l2 = self.ctx.info.l2_cache_bytes;
+    return l2 != 0 and weight_bytes + l2 / 4 <= l2 / 4 * 3;
+}
+
 pub fn l2RowChunk(self: *const CudaCompute, rows: usize, bytes_per_row: usize, weight_bytes: usize) usize {
     const l2 = self.ctx.info.l2_cache_bytes;
     if (rows < 4096 or l2 == 0 or bytes_per_row == 0) return rows;
@@ -13196,7 +13139,7 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     // The pre-norm writes its F32 rows beside the BF16 ones the GEMMs read
     // (the kernel's contract); both are this call's temporaries.
     const narrow_norm = pre_norm != null and normWarpRowsBf16Eligible(hidden);
-    var normed = if (pre_norm != null and !narrow_norm) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
+    var normed = if (pre_norm != null) try preNormF32Scratch(self, rows, hidden, narrow_norm) else buffer_mod.DeviceBuffer{};
     defer releaseDeviceBuffer(self, &normed);
     const ffn_chunk_rows = l2RowChunk(self, rows, intermediate * 2 * @sizeOf(f32), try checkedMul(try checkedMul(hidden, intermediate), 4));
     const ffn_padded_rows = if (pre_norm != null) (std.math.divCeil(usize, rows, ffn_chunk_rows) catch unreachable) * ffn_chunk_rows else rows;
@@ -13215,9 +13158,20 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (chunk_count > gated_ffn_max_chunks) return null;
     const padded_rows = ffn_padded_rows;
     const chunk_wide = try checkedMul(chunk_rows, intermediate);
-    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
+    // Gate and up weights too large to stay in L2 beside a row chunk
+    // (Qwen3-VL's 2,048 x 6,144 pair) write their GEMM outputs as BF16, the
+    // checkpoint's activation precision, and the product reads them
+    // (`runSeparateBf16Inputs`): the F32 rows (8 bytes a row x intermediate
+    // value written and read back, with no chunk to keep them in L2) cost
+    // 122 ms of an 8-image request and 42 ms at 8 x 1k on the GB10, and the
+    // scores moved toward the BF16 oracle (8 x 1k max |d| 0.0278 -> 0.0276,
+    // one image 0.0022 -> 0.0016 with the tower change). Pairs that fit keep
+    // F32 outputs in L2.
+    const bf16_pair = !l2HoldsWeights(self, try checkedMul(try checkedMul(hidden, intermediate), 4));
+    const value_bytes: usize = if (bf16_pair) 2 else @sizeOf(f32);
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, value_bytes));
     defer releaseDeviceBuffer(self, &gate_values);
-    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
+    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, value_bytes));
     defer releaseDeviceBuffer(self, &up_values);
     var product = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
     defer releaseDeviceBuffer(self, &product);
@@ -13237,6 +13191,19 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         const start = chunk * chunk_rows;
         const n = @min(chunk_rows, padded_rows - start);
         const source = buffer_mod.DeviceBuffer{ .ptr = activation.buffer.ptr + start * hidden * 2, .len = n * hidden * 2 };
+        if (bf16_pair) {
+            const pair_request: cublaslt_mod.CublasLt.DenseRequest = .{ .precision = .bf16, .output_precision = .bf16, .rows = n, .in_dim = hidden, .out_dim = intermediate };
+            gate_plans[chunk] = .{ .vendor = blas.preflightDense(&self.ctx, pair_request, .{ .dst = gate_values, .input = source, .weight = gate.buffer, .workspace = workspace }) catch |err| switch (err) {
+                error.CublasLtUnsupported => return null,
+                else => return err,
+            } };
+            up_plans[chunk] = .{ .vendor = blas.preflightDense(&self.ctx, pair_request, .{ .dst = up_values, .input = source, .weight = up.buffer, .workspace = workspace }) catch |err| {
+                gate_plans[chunk].deinit();
+                return if (err == error.CublasLtUnsupported) null else err;
+            } };
+            prepared += 1;
+            continue;
+        }
         gate_plans[chunk] = try prepareBf16Projection(self, gate_values, source, gate.buffer, workspace, n, hidden, intermediate, false) orelse return null;
         up_plans[chunk] = prepareBf16Projection(self, up_values, source, up.buffer, workspace, n, hidden, intermediate, false) catch |err| {
             gate_plans[chunk].deinit();
@@ -13257,12 +13224,7 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (pre_norm) |norm| {
         // The ordinary F32 norm narrowed once, so the GEMMs read exactly what
         // staging the separate norm's output would give them.
-        if (narrow_norm) {
-            try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-        } else {
-            try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
-            try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
-        }
+        try preNormRowsBf16(self, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps, narrow_norm, normed);
         self.stats.launch_norm += 1;
         self.stats.launch_norm_rms += 1;
         self.stats.bf16_cublaslt_activation_staging_calls += 1;
@@ -13272,6 +13234,10 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         const n = @min(chunk_rows, rows - start);
         try g.submit(self);
         try u.submit(self);
+        if (bf16_pair) {
+            try self.lighton.activation.runSeparateBf16Inputs(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
+            continue;
+        }
         try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
     }
     if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
@@ -13386,10 +13352,11 @@ fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCau
     };
     if (!packed_rows and !tiles_mod.eligible(&tiles_request_probe)) return null;
 
-    // Rows of up to 1,024 values narrow the warp-row norm in its own pass;
-    // wider rows write the F32 norm and convert it.
+    // Rows of up to 1,024 values narrow the warp-row norm in its own pass,
+    // wider rows the block-tree norm's (`preNormRowsBf16`).
     const narrow_norm = normWarpRowsBf16Eligible(hidden);
-    var normed = if (narrow_norm) buffer_mod.DeviceBuffer{} else try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
+    if (!narrow_norm) try self.lighton.activation.init(&self.ctx);
+    var normed = try preNormF32Scratch(self, rows, hidden, narrow_norm);
     defer releaseDeviceBuffer(self, &normed);
     // Row chunks keep a chunk's F32 keys and values (and its queries, which
     // the head pass rewrites in place) in L2 between the GEMMs and the head
@@ -13448,12 +13415,7 @@ fn bf16ProjectionCausalAttention(ctx: *anyopaque, request: *const ops.PreNormCau
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
     defer if (operation_profile) |*scope| scope.end();
-    if (narrow_norm) {
-        try self.kernels.compact_rows.normWarpRowsBf16(&self.ctx, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
-    } else {
-        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps);
-        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
-    }
+    try preNormRowsBf16(self, normed_bf16, input.buffer, tensorFromCt(request.norm_weight).buffer, rows, hidden, request.eps, narrow_norm, normed);
     for (0..chunk_count) |chunk| {
         const start = chunk * chunk_rows;
         const n = @min(chunk_rows, rows - start);
@@ -15584,7 +15546,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
         // Idle buffers that did not fit go back to the driver before the
         // held bytes would pass the request's high water.
         const in_use = heldBytesUnlocked(self) -| self.temp_buffers.bytes;
-        const allowance = request_high_water.idleAllowance(in_use, len, self.request_high_water.peak, cudaTempCacheBudgetBytes(self));
+        const allowance = request_high_water.idleAllowance(in_use, len, self.request_high_water.peak, self.request_high_water.idleBudget(cudaTempCacheBudgetBytes(self)));
         while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > allowance) {
             var oldest = self.temp_buffers.orderedRemove(0);
             self.request_high_water.evictions += 1;
@@ -16306,8 +16268,8 @@ pub fn beginHighWaterRequest(self: *CudaCompute) void {
     self.request_high_water.hits_at_begin = self.stats.temp_buffer_hits;
 }
 
-/// Close the request: idle temporaries beyond the ordinary cache budget go
-/// back to the driver.
+/// Close the request: idle temporaries beyond the ordinary cache budget (all
+/// of them where the session releases idle temporaries) go back to the driver.
 pub fn endHighWaterRequest(self: *CudaCompute) void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
@@ -16315,7 +16277,7 @@ pub fn endHighWaterRequest(self: *CudaCompute) void {
         return;
     }
     self.request_high_water.end();
-    const budget = cudaTempCacheBudgetBytes(self);
+    const budget = self.request_high_water.idleBudget(cudaTempCacheBudgetBytes(self));
     while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > budget) {
         var oldest = self.temp_buffers.orderedRemove(0);
         evictTempBufferUnlocked(self, &oldest);
@@ -16394,7 +16356,7 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
     if (sample) |started| self.temp_scan_profile.end(1, started, 0);
     if (highWaterActive(self) and self.temp_buffers.buffers.items.len < max_buffers) {
         const held = heldBytesUnlocked(self);
-        if (request_high_water.retains(held, held -| (cached_bytes + buffer.len), self.request_high_water.peak, cache_budget)) {
+        if (request_high_water.retains(held, held -| (cached_bytes + buffer.len), self.request_high_water.peak, self.request_high_water.idleBudget(cache_budget))) {
             self.temp_buffers.append(self.allocator, buffer.*) catch {
                 try evictTempBufferUnlockedUsing(self, buffer, checked);
                 return;
@@ -18987,53 +18949,6 @@ fn supportsLinearPackedNamedOp(ctx: *anyopaque) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     return self.capability_profile == .embedding_gemma2 and self.embedding_gemma2.policy.packed_projections;
 }
-fn audioOutputMatches(input: *const CudaTensor, output: *const CudaTensor, bytes: usize) bool {
-    return output.owned_by_tensor and output.owns_buffer and output.resident_parent == null and
-        !output.immutable_cache_backing and !output.immutable_graph_input and !output.model_constant and
-        output.buffer.ptr != 0 and output.dtype == .f32 and output.quant_type == null and
-        output.elem_count == input.elem_count and
-        std.mem.eql(i64, output.shape, input.shape) and output.buffer.len >= bytes;
-}
-
-test "CUDA audio retained views prove publication custody and byte bounds" {
-    var publication: CudaTensor = .{ .buffer = .{ .ptr = 0x1000, .len = 32 }, .shape = &.{}, .elem_count = 8, .dtype = .f32 };
-    var view: CudaTensor = .{ .buffer = .{ .ptr = 0x1010, .len = 16 }, .shape = &.{}, .elem_count = 4, .dtype = .f32, .resident_parent = &publication };
-    try std.testing.expect(audioInputRetainsPublication(&publication, &publication, 32));
-    try std.testing.expect(audioInputRetainsPublication(&view, &publication, 16));
-    try std.testing.expect(!audioInputRetainsPublication(&view, &publication, 20));
-    view.resident_parent = null;
-    try std.testing.expect(!audioInputRetainsPublication(&view, &publication, 16));
-}
-
-test "CUDA unusable audio workspace drops its owner and preserves retry policy" {
-    const audio = @import("audio_execution_plan.zig");
-    for ([_]bool{ false, true }) |retry| {
-        var entry: audio.Entry = .{
-            .warmed = true,
-            .stamp = 1,
-            .owner = try audio.Owner.create(std.testing.allocator),
-            .declaration = .{ .source_key = 63, .packed_layers = 0, .fingerprint = 19 },
-        };
-        retireUnusableAudioPlan(&entry, .{}, retry);
-        try std.testing.expectEqual(@as(u64, 63), entry.declaration.?.source_key);
-        try std.testing.expectEqual(@as(u64, 19), entry.declaration.?.fingerprint);
-        try std.testing.expect(entry.owner == null and entry.warmed);
-        try std.testing.expectEqual(!retry, entry.disabled);
-    }
-}
-
-test "CUDA audio replay output contract rejects changed logical geometry" {
-    const input: CudaTensor = .{ .buffer = .{ .ptr = 256, .len = 16 }, .shape = @constCast(&[_]i64{ 2, 2 }), .elem_count = 4, .dtype = .f32 };
-    const padded: CudaTensor = .{ .buffer = .{ .ptr = 512, .len = 32 }, .shape = input.shape, .elem_count = 4, .dtype = .f32 };
-    const reshaped: CudaTensor = .{ .buffer = padded.buffer, .shape = @constCast(&[_]i64{ 1, 4 }), .elem_count = 4, .dtype = .f32 };
-    try std.testing.expect(audioOutputMatches(&input, &padded, 16));
-    try std.testing.expect(!audioOutputMatches(&input, &reshaped, 16));
-    var view: CudaTensor = .{ .buffer = padded.buffer, .shape = input.shape, .elem_count = 4, .dtype = .f32, .resident_parent = @constCast(&padded) };
-    try std.testing.expect(!audioOutputMatches(&input, &view, 16));
-    view.resident_parent = null;
-    view.owns_buffer = false;
-    try std.testing.expect(!audioOutputMatches(&input, &view, 16));
-}
 
 /// Callers bind disjoint destination spans before submitting unordered copies.
 fn submitUnorderedDeviceCopies(self: *CudaCompute, submit: driver_mod.MemcpyBatchAsync, destinations: []driver_mod.CUdeviceptr, sources: []driver_mod.CUdeviceptr, sizes: []usize, bytes: usize) !void {
@@ -19044,116 +18959,6 @@ fn submitUnorderedDeviceCopies(self: *CudaCompute, submit: driver_mod.MemcpyBatc
     try self.ctx.driver.check(submit(destinations.ptr, sources.ptr, sizes.ptr, sizes.len, &attributes, &attribute_indices, 1, self.ctx.stream));
     @import("../../execution/transfer_audit.zig").deviceCopy(bytes);
     self.stats.d2d_bytes += bytes;
-}
-
-const AudioArena = @import("../../backends/embedding_gemma2_cuda.zig").Arena;
-
-fn audioInputStamp(tensor: *const CudaTensor) ?AudioArena.AudioInputStamp {
-    const owner = tensor.resident_parent orelse tensor;
-    if (!owner.model_constant or owner.gemma4_projector_constant or owner.buffer.ptr != tensor.buffer.ptr)
-        return null;
-    return .{ .allocation = owner.buffer.allocation_token orelse return null, .address = owner.buffer.ptr };
-}
-
-fn stageAudioGraphInputs(self: *CudaCompute, arena: *AudioArena, input_bank: buffer_mod.DeviceBuffer, inputs: []const CT, spans: []const CudaCompute.AudioInputSpan) !@import("../../execution/runtime_observation.zig").AudioInputStaging {
-    // The caller proves every source is outside the arena and the placement
-    // gives each destination a separate slice. A batch has no internal order.
-    const same_bank = input_bank.ptr == arena.audio_staged_bank;
-    var next_stamps: @TypeOf(arena.audio_staged_inputs) = @splat(null);
-    // A failed batch can have submitted part of its work. Clear all receipts
-    // so the next request restages every source regardless of old identity.
-    errdefer {
-        arena.audio_staged_bank = 0;
-        arena.audio_staged_inputs = @splat(null);
-    }
-    var destinations: [CudaCompute.AudioPlan.max_inputs]driver_mod.CUdeviceptr = undefined;
-    var sources: [CudaCompute.AudioPlan.max_inputs]driver_mod.CUdeviceptr = undefined;
-    var sizes: [CudaCompute.AudioPlan.max_inputs]usize = undefined;
-    var count: usize = 0;
-    var receipt: @import("../../execution/runtime_observation.zig").AudioInputStaging = .{};
-    for (inputs, spans, 0..) |ct, span, index| {
-        const tensor = tensorFromCt(ct);
-        const stamp = if (span.bytes == 0) null else audioInputStamp(tensor);
-        if (span.bytes != 0 and (!same_bank or stamp == null or !std.meta.eql(arena.audio_staged_inputs[index], stamp))) {
-            destinations[count] = (try input_bank.borrowRange(span.offset, span.bytes)).ptr;
-            sources[count] = tensor.buffer.ptr;
-            sizes[count] = span.bytes;
-            count += 1;
-            receipt.copied_bytes += span.bytes;
-        } else {
-            receipt.reused_bytes += span.bytes;
-        }
-        next_stamps[index] = stamp;
-    }
-    if (count != 0) {
-        try self.ctx.makeCurrent();
-        const submit = if (self.ctx.stream != null and count > 1) self.ctx.driver.fns.cuMemcpyBatchAsync else null;
-        if (submit) |copy| {
-            try submitUnorderedDeviceCopies(self, copy, destinations[0..count], sources[0..count], sizes[0..count], receipt.copied_bytes);
-        } else {
-            for (destinations[0..count], sources[0..count], sizes[0..count]) |destination_ptr, source_ptr, size| {
-                const destination: buffer_mod.DeviceBuffer = .{ .ptr = destination_ptr, .len = size };
-                const source: buffer_mod.DeviceBuffer = .{ .ptr = source_ptr, .len = size };
-                try destination.copyFromCurrentDevice(&self.ctx, source, size);
-                self.stats.d2d_bytes += size;
-            }
-        }
-    }
-    arena.audio_staged_bank = input_bank.ptr;
-    arena.audio_staged_inputs = next_stamps;
-    return receipt;
-}
-
-test "CUDA audio graph staging refreshes mutable inputs and retains completed constants" {
-    if (comptime !cuda_enabled) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = try CudaCompute.testing.init(a);
-    defer compute.deinit();
-    compute.capability_profile = .embedding_gemma2;
-    const cb = compute.computeBackend();
-    const input = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{2});
-    defer cb.free(input);
-    const replacement = try cb.fromFloat32Shape(&.{ 3, 4 }, &.{2});
-    defer cb.free(replacement);
-    const constant = (try cb.modelConstant("audio_tower.prepared.test.first", input)) orelse return error.TestUnexpectedResult;
-    defer cb.free(constant);
-    const new_constant = (try cb.modelConstant("audio_tower.prepared.test.second", replacement)) orelse return error.TestUnexpectedResult;
-    defer cb.free(new_constant);
-    const alignment = @import("../../execution/stream_workspace.zig").alignment;
-    const span: usize = 2 * @sizeOf(f32);
-    var bank = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, alignment + span);
-    defer bank.free(&compute.ctx);
-    var arena: AudioArena = .{ .kind = .audio };
-    const spans = [_]CudaCompute.AudioInputSpan{ .{ .bytes = span }, .{ .offset = alignment, .bytes = span } };
-    const start = compute.stats.d2d_bytes;
-    const first = try stageAudioGraphInputs(&compute, &arena, bank, &.{ input, constant }, &spans);
-    try std.testing.expectEqual(2 * span, first.copied_bytes);
-    try std.testing.expectEqual(@as(usize, 0), first.reused_bytes);
-    try std.testing.expectEqual(start + 2 * span, compute.stats.d2d_bytes);
-    const reused = try stageAudioGraphInputs(&compute, &arena, bank, &.{ replacement, constant }, &spans);
-    try std.testing.expectEqual(span, reused.copied_bytes);
-    try std.testing.expectEqual(span, reused.reused_bytes);
-    try std.testing.expectEqual(start + 3 * span, compute.stats.d2d_bytes);
-    const replaced = try stageAudioGraphInputs(&compute, &arena, bank, &.{ replacement, new_constant }, &spans);
-    try std.testing.expectEqual(2 * span, replaced.copied_bytes);
-    try std.testing.expectEqual(@as(usize, 0), replaced.reused_bytes);
-    try std.testing.expectEqual(start + 5 * span, compute.stats.d2d_bytes);
-    try std.testing.expectError(error.InvalidShape, stageAudioGraphInputs(&compute, &arena, try bank.borrowRange(0, span), &.{ input, constant }, &spans));
-    try std.testing.expectEqual(start + 5 * span, compute.stats.d2d_bytes);
-    try std.testing.expect(arena.audio_staged_inputs[1] == null);
-    const reset = try stageAudioGraphInputs(&compute, &arena, bank, &.{ replacement, new_constant }, &spans);
-    try std.testing.expectEqual(2 * span, reset.copied_bytes);
-    try std.testing.expectEqual(@as(usize, 0), reset.reused_bytes);
-    var other_bank = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, bank.len);
-    defer other_bank.free(&compute.ctx);
-    const rebound = try stageAudioGraphInputs(&compute, &arena, other_bank, &.{ replacement, new_constant }, &spans);
-    try std.testing.expectEqual(2 * span, rebound.copied_bytes);
-    try std.testing.expectEqual(@as(usize, 0), rebound.reused_bytes);
-    var result: [2]f32 = undefined;
-    for (spans) |copy| {
-        try (try other_bank.borrowRange(copy.offset, copy.bytes)).copyToHost(&compute.ctx, std.mem.asBytes(&result));
-        try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, &result);
-    }
 }
 
 fn freeRetainedAudioOutput(tensor: *CudaTensor, cleanup: CacheCleanup) void {
@@ -19173,556 +18978,6 @@ fn freeRetainedAudioOutput(tensor: *CudaTensor, cleanup: CacheCleanup) void {
     owner.release();
 }
 
-fn dropAudioGraphOutput(raw: *anyopaque, cleanup: CacheCleanup) void {
-    const tensor: *CudaTensor = @ptrCast(@alignCast(raw));
-    const previous = tensor.resident_references.fetchSub(1, .acq_rel);
-    std.debug.assert(previous != 0);
-    if (previous == 1) freeRetainedAudioOutput(tensor, cleanup);
-}
-
-fn retainAudioGraphBacking(self: *CudaCompute, bank: *buffer_mod.DeviceBuffer, quota: *CacheQuota, input: *const CudaTensor, bytes: usize) !@import("retained_execution_cache.zig").RetainedOutput {
-    std.debug.assert(quota.* == .prepared and !bank.borrowed and bank.len >= bytes);
-    const retirement = try storageRetirement(self, bank.allocation_bytes);
-    const allocator = retirement.allocator;
-    const tensor = try allocator.create(CudaTensor);
-    errdefer allocator.destroy(tensor);
-    const shape = try allocator.dupe(i64, input.shape);
-    errdefer allocator.free(shape);
-    try retirement.adoptBuffers(&self.ctx, &.{bank.*});
-    retirement.retain();
-    tensor.* = .{
-        .storage_retirement = retirement,
-        .retained_quota = quota.*,
-        .immutable_cache_backing = true,
-        .buffer = bank.*,
-        .dtype = .f32,
-        .shape = shape,
-        .elem_count = input.elem_count,
-    };
-    tensor.buffer.len = bytes;
-    quota.* = .none;
-    bank.* = .{ .ptr = bank.ptr, .len = bank.len, .borrowed = true };
-    return .{
-        .owner = tensor,
-        .quota = &tensor.retained_quota,
-        .retirement_slot = &tensor.cache_retirement_slot,
-        .release = dropAudioGraphOutput,
-    };
-}
-
-/// A held publication can feed eager execution through a retained view.
-/// Its owner must cover the entire read span, including the view's offset.
-fn audioInputRetainsPublication(input: *const CudaTensor, published: *const CudaTensor, bytes: usize) bool {
-    var origin = input;
-    while (origin != published) origin = origin.resident_parent orelse return false;
-    if (input.buffer.ptr < published.buffer.ptr) return false;
-    const offset = input.buffer.ptr - published.buffer.ptr;
-    return offset <= published.buffer.len and bytes <= published.buffer.len - offset;
-}
-
-fn retireUnusableAudioPlan(entry: *@import("audio_execution_plan.zig").Entry, current: CacheCleanup, retry: bool) void {
-    entry.disabled = !retry;
-    entry.retireOwner(current) catch |err| {
-        // Custody has not transferred. Keep the backing for normal eviction
-        // but decline a retry with an unfinished recipe.
-        entry.disabled = true;
-        std.log.warn("CUDA unusable audio plan retirement failed: {s}", .{@errorName(err)});
-    };
-}
-
-fn runAudioWithWorkspace(
-    self: *CudaCompute,
-    scope: *@import("../../execution/stream_workspace.zig").Scope,
-    context: *anyopaque,
-    inputs: []const CT,
-    original_inputs: []const CT,
-    run: *const fn (*anyopaque, []const CT) anyerror!CT,
-) !CT {
-    std.debug.assert(self.execution_scope == null);
-    self.execution_scope = scope;
-    defer self.execution_scope = null;
-    const output = try run(context, inputs);
-    if (std.mem.indexOfScalar(CT, inputs, output) == null and std.mem.indexOfScalar(CT, original_inputs, output) == null) {
-        // The audio publication owns one F32 span. Projection mirrors are
-        // temporary within this workspace, including any on its final norm.
-        const tensor = tensorFromCt(output);
-        if (tensor.owns_bf16_mirror) {
-            releaseDeviceBuffer(self, &tensor.bf16_mirror);
-            tensor.owns_bf16_mirror = false;
-        }
-        if (tensor.owns_q8_1_mirror) {
-            releaseDeviceBuffer(self, &tensor.q8_1_mirror);
-            tensor.owns_q8_1_mirror = false;
-        }
-    }
-    return output;
-}
-
-fn groupedAudioWorkspaceChoice(ctx: *anyopaque, recipe: CudaCompute.CacheFunding.AudioRecipe) anyerror!ops.ComputeBackend.AudioWorkspaceChoice {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const schedule = @import("../../execution/audio_schedule.zig");
-    const grouping = try recipe.groupedRows();
-    const partition = recipe.dispatchSegments(&grouping);
-    const rows = grouping.total;
-    const Inputs = schedule.ExecutionInputs;
-    var shapes: [Inputs.count][2]i64 = undefined;
-    const metadata = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-    const inputs = metadata[0..Inputs.cudaCount(recipe.count)];
-    const key = recipe.key(partition, 0, recipe.blocks);
-    for (&self.audio_plans.entries) |*entry| {
-        const snapshot = entry.declaration orelse continue;
-        if (snapshot.source_key != key or snapshot.packed_layers != recipe.packed_layers) continue;
-        // Borrow only the immutable signature, even if Stage admission yields
-        // and a peer retires the actual owner. The current base certifies the
-        // weight and constant generations before any plan is reused.
-        const declaration: schedule.WorkspaceDeclaration = .{ .events = &.{}, .published_slot = 0, .fingerprint = snapshot.fingerprint };
-        const base = try self.audioCacheBase(declaration.cacheKey(key), inputs, null);
-        if (base.key != entry.key) continue;
-        // The rejected recording was drained. A later invocation can fund
-        // the observed key without retrying a failed declared schedule.
-        if (entry.disabled) return .observe;
-        if (entry.executableFor(base) != null) return .{ .declared = declaration };
-    }
-    return .compile;
-}
-
-fn groupedAudioWorkspaceBytes(ctx: *anyopaque, physical: @import("../../execution/grouped_audio_block.zig").Physical) anyerror!?usize {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    switch (physical) {
-        .admit => |precision| {
-            if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.audio_graph or
-                (sourceScalarStorageOp(ctx, .audio) == .bf16) != precision.source_bf16) return null;
-            return 0;
-        },
-        .f32_plan => |recipe| {
-            if (self.ctx.info.compute_major < 8) return null;
-            if (recipe.packed_layers == 0) return 0;
-            if (!self.embedding_gemma2.policy.packed_projections) return null;
-            const widths = [3]usize{ recipe.hidden, recipe.hidden, recipe.hidden };
-            const elements = try checkedMul(recipe.hidden, recipe.hidden);
-            const dims = [2]i64{ @intCast(recipe.hidden), @intCast(recipe.hidden) };
-            for (0..recipe.blocks) |layer| {
-                if (recipe.packed_layers & (@as(u16, 1) << @intCast(layer)) == 0) continue;
-                var storage: [3][128]u8 = undefined;
-                const names = try audioPackedQkvNames(&storage, layer);
-                const request = try CudaCompute.packedNamedCacheRequest(&names, &widths, recipe.hidden);
-                if (self.embedding_gemma2.execution.findPacked(request.packed_weight.name.slice())) |pack| {
-                    if (pack.ptr == 0 or pack.len != request.packed_weight.bytes) return null;
-                    continue;
-                }
-                // The first ordinary run prepares this exact pack under Stage
-                // funding. It publishes the post-pack key before arena admission.
-                for (names) |name| {
-                    const weight = self.resident_weights.getPtr(name) orelse return null;
-                    if ((weight.dtype != .bf16 and weight.dtype != .f32) or weight.quant_type != null or weight.tc_quant != null or
-                        weight.elem_count != elements or !std.mem.eql(i64, weight.shape, &dims) or weight.buffer.ptr == 0 or
-                        weight.buffer.len < try checkedMul(elements, weight.dtype.byteSize())) return null;
-                }
-            }
-            return 0;
-        },
-        .f32_norm => |value| {
-            const weight = self.resident_weights.getPtr(value.name) orelse return null;
-            if (weight.dtype != .f32 or weight.quant_type != null or weight.tc_quant != null or weight.buffer.ptr == 0 or
-                weight.elem_count != value.width or !std.mem.eql(i64, weight.shape, &.{@intCast(value.width)})) return null;
-            return 0;
-        },
-        .linear => |value| {
-            const weight = self.resident_weights.getPtr(value.name) orelse return null;
-            const geometry = try SourceLinearGeometry.resolve(value.rows, null, value.width, value.columns);
-            if (weight.quant_type != null or weight.tc_quant != null or
-                (weight.dtype != .f32 and weight.dtype != .bf16) or weight.buffer.ptr == 0 or
-                weight.elem_count != geometry.weight_count or
-                !std.mem.eql(i64, weight.shape, &.{ @intCast(value.columns), @intCast(value.width) })) return null;
-            const element_bytes: usize = if (weight.dtype == .bf16) @sizeOf(u16) else @sizeOf(f32);
-            if (weight.buffer.len < try checkedMul(geometry.weight_count, element_bytes)) return null;
-            if (!value.source_bf16) {
-                if (boundaryMixedWeight(self, weight) != null) return null;
-                // Dense F32 output uses the model-owned vendor staging bank
-                // when needed. No allocation belongs to the scoped operation.
-                return 0;
-            }
-            const layout = try sourceLinearLayout(self.ctx.info.compute_major, geometry.rows, value.width, value.columns, weight.dtype != .bf16, false);
-            return if (!value.column_major and sourceGroupedBf16Available(self, value.width, value.columns))
-                (try layout.withPointerBank(kernels_mod.KernelModule.batched_bf16_pointer_bytes)).bytes
-            else
-                layout.bytes;
-        },
-        .norm => |value| {
-            const weight = self.resident_weights.getPtr(value.name) orelse return null;
-            if (weight.quant_type != null or weight.tc_quant != null or
-                (weight.dtype != .f32 and weight.dtype != .bf16) or weight.buffer.ptr == 0 or
-                weight.elem_count != value.width or !std.mem.eql(i64, weight.shape, &.{@intCast(value.width)})) return null;
-            const geometry = try SourceRmsGeometry.resolve(.{
-                .rows = value.rows,
-                .width = value.width,
-                .reference_layout = if (value.segments.len == 0) .contiguous else .channel_major,
-                .reference_rows_per_batch = if (value.segments.len == 0) value.rows else 0,
-                .segments = value.segments,
-            }, self.ctx.info.multiprocessor_count, self.source_reduction_threads_per_sm);
-            return (try SourceF32Operands(2).Layout.resolve(.{ null, if (weight.dtype == .bf16) value.width else null }, geometry.partial_bytes)).bytes;
-        },
-        .attention => |value| {
-            const Source = @import("local_relative_source.zig");
-            var clips: [@import("../../execution/audio_schedule.zig").GroupedRows.max_clips]Source.Plan = undefined;
-            if (value.segments.len > clips.len) return null;
-            return (try Source.planGroup(clips[0..value.segments.len], value.segments, value.rows, value.heads, value.head_dim, value.chunk, value.context, value.left)).bytes;
-        },
-    }
-}
-
-/// F32 warms the vendor plans before binding its declared arena. Dynamic
-/// callbacks may observe their first stable execution to obtain a plan.
-pub fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: ops.ComputeBackend.AudioDispatch) anyerror!?CT {
-    const cleanup = dispatch.cleanup;
-    const observation = @import("../../execution/runtime_observation.zig");
-    const plan_mod = @import("audio_execution_plan.zig");
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const enabled = self.capability_profile == .embedding_gemma2 and self.embedding_gemma2.policy.audio_graph;
-    if (!enabled or
-        self.audio_execution_active or self.execution_scope != null or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        inputs.len == 0 or inputs.len > plan_mod.max_inputs or try self.ctx.streamCaptureActive()) return null;
-    self.audio_execution_active = true;
-    defer self.audio_execution_active = false;
-    var input_metadata: [CudaCompute.AudioPlan.max_inputs]CudaCompute.AudioCacheInput = undefined;
-    for (inputs, input_metadata[0..inputs.len]) |ct, *metadata| {
-        const tensor = tensorFromCt(ct);
-        try ensureF32(tensor);
-        metadata.* = .{ .shape = tensor.shape, .elements = tensor.elem_count };
-    }
-    var input_spans: [CudaCompute.AudioPlan.max_inputs]CudaCompute.AudioInputSpan = undefined;
-    const spans = input_spans[0..inputs.len];
-    const plan_key = if (dispatch.workspace) |workspace| workspace.cacheKey(key) else key;
-    var cache_base = try self.audioCacheBase(plan_key, input_metadata[0..inputs.len], spans);
-    for (inputs, spans) |ct, span| {
-        _ = try buffer_mod.validateRegion(tensorFromCt(ct).buffer, span.bytes, @alignOf(f32));
-    }
-    const first_input = tensorFromCt(inputs[0]);
-    const output_bytes = cache_base.output_bytes;
-    if (!cache_base.fitsArena()) return null;
-    // Use the receiving invocation's cleanup when available. An installed
-    // prepared funding scope supplies its own live epoch for legacy callers.
-    var plan_cleanup = cleanup;
-    if (self.ctx.prepared_cache_funding) |funding| if (funding.boundary) |epoch| {
-        if (cleanup.boundary) |current| {
-            if (current.record != epoch.record or current.nonce != epoch.nonce)
-                return error.BackendOperationCleanupChanged;
-        } else plan_cleanup.boundary = epoch;
-    };
-    if (dispatch.geometry) |group| {
-        // A matching sealed plan is the complete capacity proof for replay.
-        const existing = self.audioPlanFor(cache_base);
-        const sealed = if (existing) |entry| entry.executableFor(cache_base) != null else false;
-        if (!sealed and !try CudaCompute.audioWorkspaceLowerBoundFits(group.recipe.*, group.segments, group.rows, cache_base)) {
-            observation.cudaAudioResult(.workspace_preflight_declined);
-            return null;
-        }
-        if (existing == null) {
-            const weight_generation = self.embedding_gemma2.execution.weight_generation;
-            if (!try prepareAudioPackedWeights(self, group.recipe.*)) return null;
-            // Warm the plan for the addresses used by the numerical callback.
-            if (weight_generation != self.embedding_gemma2.execution.weight_generation)
-                cache_base = try self.audioCacheBase(plan_key, input_metadata[0..inputs.len], null);
-        }
-    }
-    const base_key = cache_base.key;
-    const entry = try self.audio_plans.getWithCleanup(base_key, plan_cleanup);
-    if (dispatch.workspace != null and dispatch.geometry != null and !dispatch.geometry.?.recipe.source_bf16 and !entry.disabled and !entry.warmed and entry.owner == null) {
-        // Stage may grow vendor scratch on its first ordinary submission.
-        // Keep the declaration and warm its final pointer signature without
-        // learning allocations from the real run.
-        const result = try run(context, inputs);
-        if (std.mem.indexOfScalar(CT, inputs, result) != null) return error.AudioPlanChanged;
-        errdefer freeTensorWithCleanup(self, result, plan_cleanup);
-        const warmed_base = try self.audioCacheBase(plan_key, input_metadata[0..inputs.len], null);
-        const warmed_entry = try self.audio_plans.getWithCleanup(warmed_base.key, plan_cleanup);
-        warmed_entry.warmed = true;
-        observation.cudaAudioResult(.warmed);
-        return result;
-    }
-    if (!entry.disabled and entry.owner == null) if (dispatch.workspace) |workspace| {
-        if (workspace.events.len == 0) return null;
-        if (self.ctx.prepared_cache_funding) |funding| {
-            var lease = funding.take(.{ .audio_learning = .{ .key = base_key, .declared_cold = true } }, .{ .host_scratch_bytes = @sizeOf(plan_mod.Owner) }) catch |err| switch (err) {
-                error.UnpreparedCacheAdmission => {
-                    observation.cudaAudioResult(.declaration_admission_declined);
-                    return null;
-                },
-                else => return err,
-            };
-            errdefer if (lease.owner != null)
-                lease.cancelBeforeSdk() catch platform.inference_process_supervisor.restartWorker();
-            entry.owner = try lease.publishAudioDeclaration(cache_base, workspace.events, workspace.published_slot);
-        } else {
-            if (plan_cleanup.boundary != null) return null;
-            var quota = @import("prepared_cache.zig").Lease{};
-            defer quota.releaseAfterSdkDeath();
-            const owner = try plan_mod.Owner.create(std.heap.c_allocator);
-            var published = false;
-            defer if (!published) owner.destroyUnusedOutsideExecution();
-            try owner.declare(cache_base, workspace.events, workspace.published_slot);
-            _ = try self.audio_plans.publishDeclared(cache_base, owner, plan_cleanup);
-            owner.quota = quota.publishQuota();
-            published = true;
-        }
-        if (dispatch.geometry) |group| entry.declaration = .{
-            .source_key = key,
-            .packed_layers = group.recipe.packed_layers,
-            .fingerprint = workspace.fingerprint,
-        };
-    };
-    if (entry.disabled) {
-        observation.cudaAudioResult(.disabled_plan);
-        return null;
-    }
-    if (entry.owner == null) {
-        // A warmed signature needs a learning lease before creating any
-        // numerical bindings. Declined admission leaves the eager caller in
-        // charge of its original inputs.
-        const funding = if (entry.warmed) self.ctx.prepared_cache_funding else null;
-        var learning = if (funding) |prepared| prepared.take(
-            .{ .audio_learning = .{ .key = base_key } },
-            .{ .host_scratch_bytes = @sizeOf(plan_mod.Owner) },
-        ) catch |err| switch (err) {
-            error.UnpreparedCacheAdmission => {
-                observation.cudaAudioResult(.learning_admission_declined);
-                return null;
-            },
-            else => return err,
-        } else null;
-        errdefer if (learning) |*token| if (token.owner != null)
-            token.cancelBeforeSdk() catch platform.inference_process_supervisor.restartWorker();
-
-        var canonical: [CudaCompute.AudioPlan.max_inputs]CT = undefined;
-        var canonical_count: usize = 0;
-        defer for (canonical[0..canonical_count]) |ct| freeTensor(self, ct);
-        for (inputs, spans) |ct, span| {
-            const alias = try borrowModelConstant(self, tensorFromCt(ct));
-            tensorFromCt(alias).buffer.len = span.bytes;
-            canonical[canonical_count] = alias;
-            canonical_count += 1;
-        }
-        if (!entry.warmed) {
-            const out = try run(context, canonical[0..canonical_count]);
-            if (std.mem.indexOfScalar(CT, canonical[0..canonical_count], out) != null or std.mem.indexOfScalar(CT, inputs, out) != null) return error.AudioPlanChanged;
-            entry.warmed = true;
-            observation.cudaAudioResult(.warmed);
-            return out;
-        }
-        const owner = if (learning) |*token|
-            try token.publishAudioLearning()
-        else
-            try plan_mod.Owner.create(std.heap.c_allocator);
-        entry.owner = owner;
-        const plan = &owner.plan;
-        var scope = plan_mod.Scope.observe(plan);
-        const h2d_before = self.stats.h2d_bytes;
-        const d2h_before = self.stats.d2h_bytes;
-        const out = runAudioWithWorkspace(self, &scope, context, canonical[0..canonical_count], inputs, run) catch |err| {
-            retireUnusableAudioPlan(entry, plan_cleanup, err == error.Cancelled or err == error.Timeout);
-            return err;
-        };
-        if (std.mem.indexOfScalar(CT, canonical[0..canonical_count], out) != null or std.mem.indexOfScalar(CT, inputs, out) != null) {
-            retireUnusableAudioPlan(entry, plan_cleanup, false);
-            return error.AudioPlanChanged;
-        }
-        const result = tensorFromCt(out);
-        if (!audioOutputMatches(first_input, result, output_bytes)) {
-            observation.cudaAudioResult(.learning_output_mismatch);
-        } else if (self.stats.h2d_bytes != h2d_before or self.stats.d2h_bytes != d2h_before) {
-            observation.cudaAudioResult(.learning_host_transfer);
-        } else if (!owner.seal(result.buffer.ptr, cache_base)) {
-            observation.cudaAudioResult(.learning_unsealed);
-        } else {
-            observation.cudaAudioResult(.learned);
-            return out;
-        }
-        retireUnusableAudioPlan(entry, plan_cleanup, false);
-        return out;
-    }
-    const owner = entry.owner.?;
-    const plan = &owner.plan;
-    const executable = entry.executableFor(cache_base) orelse return null;
-    const storage = executable.storage;
-    const output = storage.output orelse return null;
-    // The same complete event ABI drives preflight and actual arena lookup.
-    const cache_request = CudaCompute.audioArenaRequest(executable);
-    const arena = (try self.embedding_gemma2.execution.bindArenaRequest(&self.ctx, cache_request.arena)) orelse {
-        observation.cudaAudioResult(.arena_unavailable);
-        return null;
-    };
-    arena.pollTiming(&self.ctx);
-    // The sealed allocation plan above is the audio route's capture proof.
-    const existing_output: ?*CudaTensor = if (arena.retained_output) |retained| @ptrCast(@alignCast(retained.owner)) else null;
-    // A publication can remain live across requests. Do not launch a graph
-    // that would overwrite it. The same plan can execute into a new result.
-    const held = if (existing_output) |tensor| tensor.resident_references.load(.acquire) != 1 else false;
-    const action = if (held) .eager else arena.graphAction(true);
-    const capture = action == .capture;
-    const replay = action == .replay;
-    // Establish scratch and input custody before allocating the result or
-    // submitting profiling events and copies.
-    for (inputs, spans) |ct, span| {
-        if (span.bytes == 0) continue;
-        const source: buffer_mod.DeviceBuffer = .{ .ptr = tensorFromCt(ct).buffer.ptr, .len = span.bytes };
-        // A held publication forces eager execution into independent storage.
-        if (source.ptr == 0 or CudaCompute.stageBufferOverlap(source, arena.buffers[0]) or
-            (CudaCompute.stageBufferOverlap(source, arena.buffers[1]) and
-                !(held and audioInputRetainsPublication(tensorFromCt(ct), existing_output.?, span.bytes))))
-        {
-            observation.cudaAudioResult(.input_alias_declined);
-            return null;
-        }
-    }
-    var execution_scope = if (replay) null else try plan_mod.Scope.bind(plan, storage, arena.buffers[0].ptr, arena.buffers[0].len);
-    if (capture) SourceLinearTemporary.validateArenaCapture(self, &execution_scope.?) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => {
-            observation.cudaAudioResult(.capture_storage_declined);
-            return null;
-        },
-        else => return err,
-    };
-    // Eager execution can bind the final write even when the learned
-    // allocation has padding. The shape and element count stay logical.
-    const published_directly = !replay and !capture;
-    if (!published_directly and storage.external_output and cleanup.boundary != null and arena.output_quota == .prepared) {
-        // Optional promotion. Failure before custody transfer keeps the fully
-        // funded fixed bank and the established publication-copy path.
-        arena.retained_output = retainAudioGraphBacking(self, &arena.buffers[1], &arena.output_quota, first_input, output_bytes) catch null;
-    }
-    const retained_output: ?*CudaTensor = if (!published_directly and cleanup.boundary != null)
-        if (arena.retained_output) |retained| @ptrCast(@alignCast(retained.owner)) else null
-    else
-        null;
-    const backing_bytes = if (published_directly) output.bytes else output_bytes;
-    const out = if (retained_output) |tensor| block: {
-        const previous = tensor.resident_references.fetchAdd(1, .acq_rel);
-        std.debug.assert(previous == 1);
-        break :block @as(CT, @ptrCast(tensor));
-    } else try self.createEmbeddingGemma2TensorWithBacking(first_input.shape, first_input.elem_count, .f32, backing_bytes);
-    var out_owned = true;
-    defer if (out_owned) freeTensor(self, out);
-    const output_bank = if (published_directly) tensorFromCt(out).buffer else if (storage.external_output) arena.buffers[1] else try arena.buffers[0].borrowRange(output.offset, output.bytes);
-    if (published_directly or storage.external_output) {
-        if (execution_scope) |*scope| try scope.bindPublishedOutput(output_bank.ptr, output_bank.len);
-    }
-    const input_bank = if (replay or capture) try arena.buffers[0].borrowRange(0, storage.scratch_offset) else buffer_mod.DeviceBuffer{};
-    defer arena.noteUse(&self.ctx);
-    const timing = try arena.beginTiming(&self.ctx);
-    if (!replay) {
-        // Eager execution borrows the same logical input spans from the caller.
-        // Recording binds them to the cache's fixed addresses.
-        const scope = &execution_scope.?;
-        var views: [CudaCompute.AudioPlan.max_inputs]CudaTensor = undefined;
-        var stable: [CudaCompute.AudioPlan.max_inputs]CT = undefined;
-        for (inputs, spans, views[0..inputs.len], stable[0..inputs.len]) |ct, span, *view, *handle| {
-            const input = tensorFromCt(ct);
-            const source = if (capture) input_bank else input.buffer;
-            const offset = if (capture) span.offset else 0;
-            view.* = .{
-                .buffer = try source.borrowRange(offset, span.bytes),
-                .shape = input.shape,
-                .elem_count = input.elem_count,
-                .dtype = .f32,
-                .owns_buffer = false,
-                .owns_shape = false,
-                .owned_by_tensor = false,
-            };
-            handle.* = @ptrCast(view);
-        }
-        if (capture) self.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED) catch {
-            arena.disabled = true;
-            observation.cudaAudioResult(.capture_begin_declined);
-            return null;
-        };
-        const h2d_before = self.stats.h2d_bytes;
-        const d2h_before = self.stats.d2h_bytes;
-        const result = runAudioWithWorkspace(self, scope, context, stable[0..inputs.len], inputs, run) catch |err| {
-            if (capture) {
-                graph_mod.discardRecording(&self.ctx);
-            }
-            arena.captureFailed(err);
-            if (err == error.Cancelled or err == error.Timeout) return err;
-            retireUnusableAudioPlan(entry, plan_cleanup, false);
-            if (!capture) return err;
-            observation.cudaAudioResult(.capture_callback_declined);
-            return null;
-        };
-        // Callback inputs are borrowed stack views. Even a rejected result
-        // must never reach freeTensor if it aliases one of these handles.
-        const borrowed = std.mem.indexOfScalar(CT, stable[0..inputs.len], result) != null or
-            std.mem.indexOfScalar(CT, inputs, result) != null;
-        const matches = if (borrowed) false else valid: {
-            const result_tensor = tensorFromCt(result);
-            const valid = self.stats.h2d_bytes == h2d_before and self.stats.d2h_bytes == d2h_before and
-                scope.complete() and result_tensor.buffer.ptr == output_bank.ptr and audioOutputMatches(first_input, result_tensor, output_bytes);
-            break :valid valid;
-        };
-        if (!matches and capture) graph_mod.discardRecording(&self.ctx);
-        if (!borrowed) {
-            const result_tensor = tensorFromCt(result);
-            if (scope.owns(result_tensor.buffer.ptr)) result_tensor.owns_buffer = false;
-            freeTensor(self, result);
-        }
-        if (!matches) {
-            retireUnusableAudioPlan(entry, plan_cleanup, false);
-            // The ordinary callback may already have submitted numerical work.
-            if (!capture) return error.AudioPlanChanged;
-            observation.cudaAudioResult(.capture_layout_declined);
-            return null;
-        }
-        if (capture) {
-            arena.graph = graph_mod.endCaptureExec(&self.ctx) catch |err| {
-                // Recording matched the admitted plan. Only the SDK graph
-                // failed, so later requests can still use assigned execution.
-                arena.captureFailed(err);
-                observation.cudaAudioResult(.capture_instantiation_declined);
-                return null;
-            };
-        }
-    }
-    var staged_inputs: ?observation.AudioInputStaging = null;
-    if (replay or capture) {
-        // Capture only records the stable addresses. Stage bytes after a
-        // successful recording and immediately before the common launch.
-        if (dispatch.control) |control| try control.check();
-        staged_inputs = try stageAudioGraphInputs(self, arena, input_bank, inputs, spans);
-        try arena.launch(&self.ctx);
-        if (replay) self.audio_graph_replays += 1;
-    }
-    if (!published_directly and retained_output == null) {
-        const result = try output_bank.borrowRange(0, output_bytes);
-        try copyFromDeviceTracked(self, tensorFromCt(out).buffer, result, output_bytes);
-    }
-    // Include the publication copy in replay samples. The direct ordinary
-    // route already publishes its result as part of the measured work.
-    if (timing) |pair| try arena.endTiming(&self.ctx, pair, replay);
-    const route: observation.CudaAudioWorkspace.Route = if (capture) .recorded_and_launched else if (replay) .replayed else .eager_assigned;
-    switch (route) {
-        inline else => |tag| observation.cudaAudioResult(@field(std.meta.FieldEnum(observation.CudaAudio), @tagName(tag))),
-    }
-    observation.cudaAudioWorkspace(.{
-        .route = route,
-        .plan_origin = plan.origin,
-        .planned_events = storage.events,
-        .declared_operation_scratch_intervals = plan.declared_operation_scratch_intervals,
-        .planned_arena_bytes = storage.bytes,
-        .repacked_scratch_savings_bytes = if (storage.external_output) plan.external_scratch_savings_bytes else 0,
-        .bound_arena_bytes = arena.buffers[0].len,
-        .bound_input_bytes = input_bank.len,
-        .staged_inputs = staged_inputs,
-        .planned_terminal_bytes = output.bytes,
-        .bound_terminal_bytes = output_bank.len,
-        .terminal_outside_arena = published_directly or storage.external_output,
-    });
-    // Report the logical tensor extent to callers. The allocation ledger and
-    // temp pool still recover the full backing size from the buffer token.
-    tensorFromCt(out).buffer.len = output_bytes;
-    self.audio_arena_executes += 1;
-    out_owned = false;
-    return out;
-}
 fn audioBatchLayoutsEnabledOp(ctx: *anyopaque) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     return self.capability_profile == .embedding_gemma2;
@@ -21119,7 +20374,8 @@ fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
                 try self.kernels.launchSourcePackBf16(&self.ctx, packed_clip, source, span, request.width, input.dtype == .bf16, true, false, request.input_bounds);
                 offset += span;
             }
-        } else try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false, request.input_bounds);
+        } else if (!sourceInputReadInPlace(input, column_major, segments.len, request.input_bounds))
+            try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false, request.input_bounds);
         const bias_buffer = if (bias) |tensor| value: {
             if (!bias_epilogue) {
                 try self.kernels.launchSourcePackBf16(&self.ctx, packed_output, tensor.buffer, rows.physical, request.columns, tensor.dtype == .bf16, false, true, .{});
@@ -21145,7 +20401,10 @@ fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
                 try weight_buffer.borrowRange(segment * geometry.weight_count * 2, geometry.weight_count * 2)
             else
                 weight_buffer;
-            const x = try packed_input.borrowRange(offset * packed_stride, span * packed_stride);
+            // Row-major BF16 rows without bounds are the packed operand
+            // already: the GEMM reads them in place.
+            const operand = if (sourceInputReadInPlace(input, column_major, segments.len, request.input_bounds)) input.buffer else packed_input;
+            const x = try operand.borrowRange(offset * packed_stride, span * packed_stride);
             const y = try packed_output.borrowRange(offset * output_stride, span * output_stride);
             if (bias_epilogue) {
                 // Preserve the BF16 bias epilogue rather than rounding a GEMM
@@ -21165,6 +20424,14 @@ fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
     }
     try self.kernels.launchSourceProjectionEpilogue(&self.ctx, if (destination) |target| target.buffer else output.?.buffer, packed_output, output_count, request.epilogue);
     return request.output orelse output.?.intoTensor();
+}
+
+/// Whether `sourceLinear` can hand its input to the GEMM as the packed
+/// operand: BF16 rows, row-major, one segment, no bounds to apply (the pack
+/// would copy them unchanged), aligned as the packed span is.
+fn sourceInputReadInPlace(input: *const CudaTensor, column_major: bool, segments: usize, bounds: ops.SourceClampBounds) bool {
+    return input.dtype == .bf16 and input.quant_type == null and !column_major and segments == 1 and
+        bounds.min == null and bounds.max == null and input.buffer.ptr % 256 == 0;
 }
 
 fn SourceF32Operands(comptime count: usize) type {
@@ -22457,6 +21724,91 @@ const RelativeScoreSoftmax = @import("embedded_module.zig").EmbeddedModule(struc
     pub const image = @import("embedded_module.zig").profile(relative_score_catalog.relative_score_softmax).image;
 }, relative_score_catalog.relative_score_softmax_entries);
 
+const ConvolutionFused = @import("embedded_module.zig").EmbeddedModule(struct {
+    pub const image = @import("embedded_module.zig").profile(relative_score_catalog.convolution_fused).image;
+}, relative_score_catalog.convolution_fused_entries);
+
+/// `ComputeBackend.convReluDepthwise2d` (`lib/tile`
+/// `native_convolution.StencilReluDepthwise`): the one-channel dense
+/// stencil, ReLU and depthwise stencil in one program; the dense planes are
+/// never stored. Taken with `pointwise_conv_vendor` (the same subsampling
+/// policy); declines otherwise.
+fn convReluDepthwise2dOp(ctx: *anyopaque, input_ct: CT, dense_weight_ct: CT, dense_bias_ct: CT, depthwise_weight_ct: CT, depthwise_bias_ct: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.pointwise_conv_vendor) return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.convolution_fused.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    if (channels == 0 or kernel == 0 or stride == 0) return error.InvalidShape;
+    const mid_h = (std.math.add(usize, height, 2 * padding) catch return error.InvalidShape) -| (kernel - 1);
+    const mid_w = (std.math.add(usize, width, 2 * padding) catch return error.InvalidShape) -| (kernel - 1);
+    if (mid_h == 0 or mid_w == 0) return error.InvalidShape;
+    const mid_h_out = (mid_h - 1) / stride + 1;
+    const mid_w_out = (mid_w - 1) / stride + 1;
+    if (mid_h_out + 2 * padding < kernel or mid_w_out + 2 * padding < kernel) return error.InvalidShape;
+    const out_h = (mid_h_out + 2 * padding - kernel) / stride + 1;
+    const out_w = (mid_w_out + 2 * padding - kernel) / stride + 1;
+    const count = try checkedMul(channels, try checkedMul(out_h, out_w));
+    if (count > std.math.maxInt(u32) or try checkedMul(height, width) > std.math.maxInt(u32)) return null;
+    const input = tensorFromCt(input_ct);
+    const tensors = [_]*CudaTensor{ tensorFromCt(dense_weight_ct), tensorFromCt(dense_bias_ct), tensorFromCt(depthwise_weight_ct), tensorFromCt(depthwise_bias_ct) };
+    try ensureF32(input);
+    try ensureCount(input, height * width);
+    for (tensors, 0..) |tensor, index| {
+        try ensureF32(tensor);
+        try ensureCount(tensor, if (index % 2 == 0) try checkedMul(channels, kernel * kernel) else channels);
+    }
+    var output = try OwnedF32Output.alloc(self, &.{ 1, @intCast(channels), @intCast(out_h), @intCast(out_w) }, count);
+    defer output.deinit();
+    try self.convolution_fused.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var src = input.buffer.ptr;
+    var pointers = [_]driver_mod.CUdeviceptr{ tensors[0].buffer.ptr, tensors[1].buffer.ptr, tensors[2].buffer.ptr, tensors[3].buffer.ptr };
+    var dims = [_]u32{ @intCast(channels), @intCast(height), @intCast(width), @intCast(mid_h_out), @intCast(mid_w_out), @intCast(out_h), @intCast(out_w), @intCast(kernel), @intCast(stride), @intCast(padding) };
+    var args = [_]?*anyopaque{ &dst, &src, &pointers[0], &pointers[1], &pointers[2], &pointers[3], &dims[0], &dims[1], &dims[2], &dims[3], &dims[4], &dims[5], &dims[6], &dims[7], &dims[8], &dims[9] };
+    const threads = @import("antfly_tile").native_convolution.StencilReluDepthwise.threads;
+    try self.convolution_fused.launch(&self.ctx, .stencil_relu_depthwise, @intCast((count + threads - 1) / threads), 1, threads, &args);
+    self.stats.launch_elementwise += 1;
+    return output.intoTensor();
+}
+
+/// `ComputeBackend.gatedDepthwiseSilu` (`lib/tile`
+/// `native_convolution.GatedDepthwiseSilu`): GLU, centered depthwise
+/// convolution, bias and SiLU over time-major rows in one program (`weight`
+/// `[dim, kernel_size]`, the op's contract). Taken with
+/// `pointwise_conv_vendor` (the conformer convolution policy); declines
+/// otherwise.
+fn gatedDepthwiseSiluOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, bias_ct: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.pointwise_conv_vendor) return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.convolution_fused.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    if (rows == 0 or dim == 0 or kernel_size == 0 or kernel_size % 2 == 0) return error.InvalidShape;
+    const count = try checkedMul(rows, dim);
+    if (count > std.math.maxInt(u32) or rows > std.math.maxInt(i32) / 2) return null;
+    const input = tensorFromCt(input_ct);
+    const weight = tensorFromCt(weight_ct);
+    const bias = tensorFromCt(bias_ct);
+    try ensureF32(input);
+    try ensureF32(weight);
+    try ensureF32(bias);
+    try ensureCount(input, try checkedMul(count, 2));
+    try ensureCount(weight, try checkedMul(kernel_size, dim));
+    try ensureCount(bias, dim);
+    var output = try OwnedF32Output.alloc2(self, rows, dim, count);
+    defer output.deinit();
+    try self.convolution_fused.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var src = input.buffer.ptr;
+    var weight_ptr = weight.buffer.ptr;
+    var bias_ptr = bias.buffer.ptr;
+    var dims = [_]u32{ @intCast(rows), @intCast(dim), @intCast(kernel_size) };
+    var args = [_]?*anyopaque{ &dst, &src, &weight_ptr, &bias_ptr, &dims[0], &dims[1], &dims[2] };
+    const threads = @import("antfly_tile").native_convolution.GatedDepthwiseSilu.threads;
+    try self.convolution_fused.launch(&self.ctx, .gated_depthwise_silu, @intCast((count + threads - 1) / threads), 1, threads, &args);
+    self.stats.launch_elementwise += 1;
+    return output.intoTensor();
+}
+
 fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, geometry: ops.RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?ops.RelativeScoreSoftmax {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
@@ -22483,6 +21835,87 @@ fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, g
     try self.relative_score_softmax.launch(&self.ctx, .rows, (rows + 3) / 4, 1, 128, &args);
     self.relative_score_softmax_launches +|= 1;
     return .{ .probabilities = output.intoTensor(), .log_mass = if (mass) |*value| value.intoTensor() else null };
+}
+
+/// Transformer-XL relative attention over one sequence
+/// (`ComputeBackend.relativeShiftAttention`) straight from token-major
+/// `[t, heads * head_dim]` operands: each head's content and position
+/// products are F32 SGEMMs that read its columns in place (leading dimension
+/// `heads * head_dim`, batch stride `head_dim`), the shifted score softmax is
+/// the shared relative-score program, and the value product writes each
+/// head's columns of the token-major context. No operand is transposed or
+/// sliced. Declines (null) when the three `[heads, t, <= 2t]` score planes
+/// exceed the tiled path's budget (`conformer_ops.relativeAttentionTile`).
+fn relativeShiftAttentionF32Op(ctx: *anyopaque, q_content_ct: CT, q_position_ct: CT, k_ct: CT, v_ct: CT, positions_ct: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.token_major_relative_attention) return null;
+    const blas = if (self.graph_blas) |*value| value else return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.relative_score_softmax.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    const t = seq_len;
+    const heads = num_heads;
+    if (t == 0 or heads == 0 or head_dim == 0) return error.InvalidShape;
+    const score_budget: usize = 80 << 20;
+    if (score_budget / (@sizeOf(f32) * 4) / heads / t < t) return null;
+    const geometry = ops.RelativeScoreRows.init(t, t, heads) orelse return null;
+    const dim = try checkedMul(heads, head_dim);
+    const rel = 2 * t - 1;
+    const operands = [_]CT{ q_content_ct, q_position_ct, k_ct, v_ct, positions_ct };
+    var tensors: [5]*CudaTensor = undefined;
+    for (operands, 0..) |value, index| {
+        const tensor = tensorFromCt(value);
+        try ensureF32(tensor);
+        try ensureCount(tensor, try checkedMul(if (index == 4) rel else t, dim));
+        tensors[index] = tensor;
+    }
+    var content = try OwnedF32Output.alloc(self, &.{ @intCast(heads), @intCast(t), @intCast(t) }, try checkedMul(heads, t * t));
+    defer content.deinit();
+    var relative = try OwnedF32Output.alloc(self, &.{ @intCast(heads), @intCast(t), @intCast(rel) }, try checkedMul(heads, t * rel));
+    defer relative.deinit();
+    var probabilities = try OwnedF32Output.alloc(self, &.{ @intCast(heads), @intCast(t), @intCast(t) }, try checkedMul(heads, t * t));
+    defer probabilities.deinit();
+    var output = try OwnedF32Output.alloc2(self, t, dim, try checkedMul(t, dim));
+    defer output.deinit();
+    try self.relative_score_softmax.init(&self.ctx);
+    const token_elements = try checkedMul(t, dim);
+    // Column-major C^T[keys, queries] = K_h Q_h^T per head.
+    const scores = struct {
+        fn layout(keys: usize, queries: usize, width: usize, pitch: usize, heads_: usize, key_elements: usize, query_elements: usize) @import("libraries.zig").F32StridedBatchedLayout {
+            return .{ .m = keys, .n = queries, .k = width, .batches = heads_, .transpose_a = true, .transpose_b = false, .lda = pitch, .ldb = pitch, .ldc = keys, .stride_a = width, .stride_b = width, .stride_c = keys * queries, .a_elements = key_elements, .b_elements = query_elements, .c_elements = heads_ * keys * queries };
+        }
+    };
+    try self.ctx.makeCurrent();
+    try blas.stridedBatchedF32(self.ctx.stream, @ptrFromInt(content.buffer.ptr), @ptrFromInt(tensors[2].buffer.ptr), @ptrFromInt(tensors[0].buffer.ptr), scores.layout(t, t, head_dim, dim, heads, token_elements, token_elements));
+    try blas.stridedBatchedF32(self.ctx.stream, @ptrFromInt(relative.buffer.ptr), @ptrFromInt(tensors[4].buffer.ptr), @ptrFromInt(tensors[1].buffer.ptr), scores.layout(rel, t, head_dim, dim, heads, try checkedMul(rel, dim), token_elements));
+    var dst = probabilities.buffer.ptr;
+    var content_ptr = content.buffer.ptr;
+    var relative_ptr = relative.buffer.ptr;
+    var rows = geometry.rows;
+    var queries = geometry.queries;
+    var keys = geometry.keys;
+    var factor = scale;
+    var mass_ptr: driver_mod.CUdeviceptr = 0;
+    var args = [_]?*anyopaque{ &dst, &content_ptr, &relative_ptr, &rows, &queries, &keys, &factor, &mass_ptr };
+    try self.relative_score_softmax.launch(&self.ctx, .rows, (rows + 3) / 4, 1, 128, &args);
+    self.relative_score_softmax_launches +|= 1;
+    // Column-major O_h[head_dim, queries] (pitch dim) = V_h[head_dim, keys] P_h^T.
+    try blas.stridedBatchedF32(self.ctx.stream, @ptrFromInt(output.buffer.ptr), @ptrFromInt(tensors[3].buffer.ptr), @ptrFromInt(probabilities.buffer.ptr), .{
+        .m = head_dim,
+        .n = t,
+        .k = t,
+        .batches = heads,
+        .lda = dim,
+        .ldb = t,
+        .ldc = dim,
+        .stride_a = head_dim,
+        .stride_b = t * t,
+        .stride_c = head_dim,
+        .a_elements = token_elements,
+        .b_elements = heads * t * t,
+        .c_elements = token_elements,
+    });
+    self.stats.launch_linear += 3;
+    return output.intoTensor();
 }
 
 fn mergeRelativeAttentionF32Op(ctx: *anyopaque, previous: ops.RelativeAttentionState, next: ops.RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?ops.RelativeAttentionState {
@@ -22547,8 +21980,20 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
 fn wideRowSoftmaxOp(ctx: *anyopaque, request: *const ops.WideRowSoftmaxRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const width = request.width;
-    if (width % 4096 != 0 or self.kernels.row_softmax_f32_vec4_block1024 == null) return null;
     const tensor = tensorFromCt(request.input);
+    if (tensor.dtype == .bf16) {
+        // BF16 rows (the sampler's conditioning): BF16 probabilities, the
+        // F32 entry's rounded as a BF16 projection packs its operand.
+        if (width % 4096 != 0 or self.kernels.row_softmax_bf16_vec4_block1024_bf16 == null) return null;
+        if (tensor.quant_type != null or tensor.elem_count == 0 or tensor.elem_count % width != 0) return error.InvalidShape;
+        const shape = try dupeShape(self.allocator, tensor.shape);
+        errdefer self.allocator.free(shape);
+        var probabilities = try allocDeviceBuffer(self, try checkedMul(tensor.elem_count, @sizeOf(u16)));
+        errdefer discardUnpublishedDeviceBuffer(self, &probabilities);
+        try self.kernels.launchWideRowSoftmaxBf16(&self.ctx, probabilities, tensor.buffer, tensor.elem_count / width, width);
+        return createTensorWithDType(self, probabilities, shape, tensor.elem_count, .bf16);
+    }
+    if (width % 4096 != 0 or self.kernels.row_softmax_f32_vec4_block1024 == null) return null;
     try ensureF32(tensor);
     if (tensor.elem_count == 0 or tensor.elem_count % width != 0) return error.InvalidShape;
     var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
@@ -23063,7 +22508,16 @@ pub fn supportsCategoricalEntropyRows(cb: *const ops.ComputeBackend) bool {
 /// Return independently owned widened BF16 conditioning. The original logits
 /// remain available to their owner. Only three words per row cross to the host.
 pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, uniforms: []const f32, positions: []CategoricalPosition, vocab: usize, temperature: f32) !CT {
+    return sampleCategoricalEntropyRowsCapped(cb, logits, uniforms, positions, vocab, temperature, null);
+}
+
+/// `sampleCategoricalEntropyRows` over logits still to be capped: each is
+/// rounded to BF16 and capped at `softcap` as the sampler reads it, with the
+/// BF16-logit softcap's roundings, so the rows and outcomes are those of the
+/// capped logits without a pass that writes them.
+pub fn sampleCategoricalEntropyRowsCapped(cb: *const ops.ComputeBackend, logits: CT, uniforms: []const f32, positions: []CategoricalPosition, vocab: usize, temperature: f32, softcap: ?f32) !CT {
     if (!supportsCategoricalEntropyRows(cb)) return error.UnsupportedBackendOp;
+    if (softcap) |cap| if (!std.math.isFinite(cap) or cap <= 0) return error.InvalidSamplingParameters;
     if (uniforms.len == 0 or uniforms.len != positions.len or vocab == 0) return error.InvalidShape;
     if (!std.math.isFinite(temperature) or temperature <= 0) return error.InvalidSamplingParameters;
     for (uniforms) |u| if (!(u >= 0 and u < 1)) return error.InvalidSamplingParameters;
@@ -23072,8 +22526,12 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
     const input = tensorFromCt(logits);
     try ensureF32(input);
     if (input.elem_count != count) return error.InvalidShape;
-    var signal = try OwnedF32Output.alloc2(self, uniforms.len, vocab, count);
-    defer signal.deinit();
+    // The conditioning rows are BF16 values: kept as BF16 storage, half the
+    // bytes to write here and to read in the next pass's softmax.
+    const shape = try allocShape2(self.allocator, uniforms.len, vocab);
+    errdefer self.allocator.free(shape);
+    var signal_buffer = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(u16)));
+    errdefer discardUnpublishedDeviceBuffer(self, &signal_buffer);
     const uniform_bytes = std.mem.sliceAsBytes(uniforms);
     const result_bytes = std.mem.sliceAsBytes(positions);
     var random = try allocRetainedDeviceBuffer(self, uniform_bytes.len);
@@ -23082,10 +22540,10 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
     defer releaseDeviceBuffer(self, &output);
     try copyFromHostTracked(self, random, uniform_bytes);
     errdefer synchronizeAndDrainDeferredDeviceFrees(self) catch {};
-    try self.kernels.launchCategoricalEntropyRows(&self.ctx, input.buffer, signal.buffer, random, output, uniforms.len, vocab, temperature);
+    try self.kernels.launchCategoricalEntropyRows(&self.ctx, input.buffer, signal_buffer, random, output, uniforms.len, vocab, temperature, softcap orelse 0);
     try copyToHostTracked(self, output, result_bytes);
     for (positions) |value| if (value.argmax >= vocab or value.sampled >= vocab or !std.math.isFinite(value.entropy)) return error.InvalidLogits;
-    return signal.intoTensor();
+    return createTensorWithDType(self, signal_buffer, shape, count, .bf16);
 }
 
 /// Retain the source softmax reduction order while publishing the value
@@ -23605,6 +23063,14 @@ fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: 
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const cb = self.computeBackend();
     return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
+}
+
+/// Several sequences' decode rows as one entry, one row at a time over this
+/// backend (`ComputeBackend.decodeAttentionRowsEach`).
+fn decodeAttentionRowsOp(ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.decodeAttentionRowsEach(self.allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
 }
 
 fn copyRows2DOp(
@@ -25016,14 +24482,25 @@ fn reducedRowPairProjection(self: *const CudaCompute) bool {
     return strictReducedProjection(self) and self.runtime_policy.seq2seq.projection_schedule == .rowpair_epilogue;
 }
 
+/// Rows up to this many take the reduced route's one-row kernel each
+/// (`runReducedProjection`); wider inputs take cuBLASLt.
+const reduced_row_projection_rows = 16;
+
 /// Caller owns the output before entry. Only capability/metadata inspection
 /// may decline before staging. Every staging/SDK failure propagates unchanged.
 fn runReducedProjection(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, bias: ?*const CudaTensor, rows: usize, inputs: usize, outputs: usize, epilogue: kernels_mod.KernelModule.F16RowPairEpilogue) !void {
     if (!reducedRowPairProjection(self) or !isF16Weight(weight)) return error.UnsupportedTensorType;
     const offset = if (bias) |value| value.buffer else buffer_mod.DeviceBuffer{};
-    if (rows == 1) {
-        try self.kernels.launchLinearF16RowPair(&self.ctx, epilogue, destination, input.buffer, weight.buffer, offset, inputs, outputs);
-        self.stats.f16_scalar_linear_calls += 1;
+    if (rows <= reduced_row_projection_rows) {
+        // A few rows (a shared decode step's windows, a prompt block) each
+        // take the one-row kernel, so every row's sums are the bits its own
+        // step gets; a weight read by the first row is in L2 for the next.
+        for (0..rows) |row| {
+            const row_input = try input.buffer.borrowRange(row * inputs * @sizeOf(f32), inputs * @sizeOf(f32));
+            const row_output = try destination.borrowRange(row * outputs * @sizeOf(f32), outputs * @sizeOf(f32));
+            try self.kernels.launchLinearF16RowPair(&self.ctx, epilogue, row_output, row_input, weight.buffer, offset, inputs, outputs);
+        }
+        self.stats.f16_scalar_linear_calls += rows;
     } else {
         const blas = if (self.cublaslt) |*value| value else return error.CudaKernelUnavailable;
         if (epilogue == .gelu and (bias == null or self.kernels.add_bias_gelu_rows_f32 == null)) return error.CudaKernelUnavailable;
@@ -28662,6 +28139,96 @@ fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, ep
     return result;
 }
 
+/// `ComputeBackend.rmsNormProjectionInput`: `antfly_rms_norm_f32_bf16`,
+/// the shared-tree row of `antfly_rms_norm_f32` that also writes each
+/// result's BF16 rounding (the `launchF32ToBf16` rounding the projections
+/// would stage) as the result's BF16 mirror. Only rows `launchRmsNormF32`
+/// takes on the same tree: several rows wider than 1,024 values, not 2,560.
+fn rmsNormProjectionInput(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.kernels.rms_norm_f32_bf16 == null or self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8) return null;
+    const input_tensor = tensorFromCt(input);
+    const weight_tensor = tensorFromCt(weight);
+    try ensureF32(input_tensor);
+    try ensureF32(weight_tensor);
+    const geometry = kernel_geometry.DenseRows.init(input_tensor.elem_count, dim) catch return error.InvalidShape;
+    try ensureCount(weight_tensor, dim);
+    if (geometry.rows <= 1 or geometry.width <= 1024 or geometry.width == 2560) return null;
+    const shape = try dupeShape(self.allocator, input_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, try checkedMul(input_tensor.elem_count, @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    var mirror = try allocDeviceBuffer(self, try checkedMul(input_tensor.elem_count, @sizeOf(u16)));
+    errdefer discardUnpublishedDeviceBuffer(self, &mirror);
+    try self.kernels.launchRmsNormF32Bf16(&self.ctx, device, mirror, input_tensor.buffer, weight_tensor.buffer, geometry.rows, geometry.width, eps);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms += 1;
+    self.stats.rms_norm_bf16_mirror_hits += 1;
+    return createTensorWithDTypeAndBf16Mirror(self, device, mirror, shape, input_tensor.elem_count, .f32);
+}
+
+/// `ComputeBackend.rmsNormTripleProjection`
+/// (`antfly_rms_norm_triple_projection_f32`): the three `rmsNorm` results
+/// over one denominator, the third's `multiplyScalar`, and the BF16 mirrors
+/// `rmsNormProjectionInput` would keep, in one row pass. Only rows
+/// `launchRmsNormF32` takes on the same shared tree.
+fn rmsNormTripleProjection(ctx: *anyopaque, request: *const ops.RmsNormTripleRequest) anyerror!?ops.RmsNormTripleResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const function = self.kernels.rms_norm_triple_projection_f32 orelse return null;
+    const mirrors_wanted = request.projection_input[0] or request.projection_input[2];
+    if (request.projection_input[1]) return null;
+    if (mirrors_wanted and (self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8)) return null;
+    const input_tensor = tensorFromCt(request.input);
+    try ensureF32(input_tensor);
+    const geometry = kernel_geometry.DenseRows.init(input_tensor.elem_count, request.dim) catch return error.InvalidShape;
+    if (geometry.width <= 1024 or geometry.width == 2560) return null;
+    var weight_buffers: [3]buffer_mod.DeviceBuffer = undefined;
+    for (request.weights, &weight_buffers) |weight, *buffer| {
+        const tensor = tensorFromCt(weight);
+        try ensureF32(tensor);
+        try ensureCount(tensor, request.dim);
+        buffer.* = tensor.buffer;
+    }
+    const f32_bytes = try checkedMul(input_tensor.elem_count, @sizeOf(f32));
+    const bf16_bytes = try checkedMul(input_tensor.elem_count, @sizeOf(u16));
+    var outputs: [3]buffer_mod.DeviceBuffer = .{ .{}, .{}, .{} };
+    var mirrors: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    var shapes: [3]?[]i64 = .{ null, null, null };
+    errdefer {
+        for (&outputs) |*buffer| if (buffer.ptr != 0) discardUnpublishedDeviceBuffer(self, buffer);
+        for (&mirrors) |*buffer| if (buffer.ptr != 0) discardUnpublishedDeviceBuffer(self, buffer);
+        for (shapes) |shape| if (shape) |value| self.allocator.free(value);
+    }
+    for (&outputs, &shapes) |*buffer, *shape| {
+        buffer.* = try allocDeviceBuffer(self, f32_bytes);
+        shape.* = try dupeShape(self.allocator, input_tensor.shape);
+    }
+    if (request.projection_input[0]) mirrors[0] = try allocDeviceBuffer(self, bf16_bytes);
+    if (request.projection_input[2]) mirrors[1] = try allocDeviceBuffer(self, bf16_bytes);
+    try self.kernels.launchRmsNormTripleProjectionF32(&self.ctx, function, outputs, mirrors, input_tensor.buffer, weight_buffers, geometry.rows, geometry.width, request.eps, request.third_scale);
+    self.stats.launch_norm += 1;
+    var results: [3]CT = undefined;
+    var made: usize = 0;
+    errdefer for (results[0..made]) |t| freeTensor(ctx, t);
+    for (0..3) |i| {
+        const mirror: buffer_mod.DeviceBuffer = switch (i) {
+            0 => mirrors[0],
+            2 => mirrors[1],
+            else => .{},
+        };
+        results[i] = if (mirror.ptr != 0)
+            try createTensorWithDTypeAndBf16Mirror(self, outputs[i], mirror, shapes[i].?, input_tensor.elem_count, .f32)
+        else
+            try createTensor(self, outputs[i], shapes[i].?, input_tensor.elem_count);
+        outputs[i] = .{};
+        shapes[i] = null;
+        if (i == 0) mirrors[0] = .{};
+        if (i == 2) mirrors[1] = .{};
+        made += 1;
+    }
+    return .{ .first = results[0], .second = results[1], .third = results[2] };
+}
+
 fn rmsNormAddOutputScaleTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, dim: usize, eps: f32) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
@@ -28788,9 +28355,11 @@ fn rmsNormTripleOp(
     eps: f32,
 ) anyerror!?ops.RmsNormTripleResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const runtime = if (self.gemma4.a4b_runtime) |*value| value else return null;
-    if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or
-        dim != runtime.config.geometry.hidden_size) return null;
+    // The three outputs are `rmsNorm`'s bits wherever `launchRmsNormF32`
+    // takes the one-block shared-tree row (the generic rows, or the 2,816
+    // register row for one row): not its 2,560 register rows or the warp rows
+    // of 1,024 values and fewer.
+    if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or dim <= 1024 or dim == 2560) return null;
     const input_tensor = tensorFromCt(input);
     const first_weight_tensor = tensorFromCt(first_weight);
     const second_weight_tensor = tensorFromCt(second_weight);
@@ -28858,6 +28427,7 @@ fn parallelFfnPostResidualOp(
     request: *const ops.ParallelFfnPostResidualRequest,
 ) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.output_scale != null or request.round_bf16) return branchPairResidualScale(self, request);
     const runtime = if (self.gemma4.a4b_runtime) |*value| value else return null;
     if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or
         request.dim != runtime.config.geometry.hidden_size) return null;
@@ -28897,6 +28467,40 @@ fn parallelFfnPostResidualOp(
         request.dim,
         request.eps,
     );
+    self.stats.launch_norm += 1;
+    return output.intoTensor();
+}
+
+/// `parallelFfnPostResidual` with the layer scale and the BF16 residual
+/// stream (`antfly_rms_norm_branch_pair_residual_scale_f32`): each branch's
+/// norm, their sum, its norm added to the residual, the scale and the
+/// rounding with the roundings of the separate `rmsNorm`, `add`,
+/// `rmsNormAddOutputScaleTensor` and `tryRoundBf16F32` kernels, so the same
+/// bits, in one row pass. Rows the separate norms would take on their 2,560
+/// register rows or warp rows, and requests without the scale, are declined.
+fn branchPairResidualScale(self: *CudaCompute, request: *const ops.ParallelFfnPostResidualRequest) !?CT {
+    const function = self.kernels.rms_norm_branch_pair_residual_scale_f32 orelse return null;
+    if (request.dim <= 1024 or request.dim == 2560) return null;
+    const shared = tensorFromCt(request.shared);
+    const routed = tensorFromCt(request.routed);
+    const residual = tensorFromCt(request.residual);
+    const weights = [3]*CudaTensor{ tensorFromCt(request.shared_weight), tensorFromCt(request.routed_weight), tensorFromCt(request.combined_weight) };
+    for ([_]*CudaTensor{ shared, routed, residual }) |t| try ensureF32(t);
+    for (weights) |t| {
+        try ensureF32(t);
+        try ensureCount(t, request.dim);
+    }
+    if (shared.elem_count % request.dim != 0 or routed.elem_count != shared.elem_count or residual.elem_count != shared.elem_count or
+        !sameShape(shared.shape, routed.shape) or !sameShape(shared.shape, residual.shape)) return null;
+    // A request without the scale keeps the A4B kernel (above) or declines:
+    // a device scalar of one would be a host upload inside a recording.
+    const scalar = tensorFromCt(request.output_scale orelse return null);
+    try ensureF32(scalar);
+    try ensureCount(scalar, 1);
+    const rows = shared.elem_count / request.dim;
+    var output = try OwnedF32Output.alloc(self, shared.shape, shared.elem_count);
+    defer output.deinit();
+    try self.kernels.launchRmsNormBranchPairResidualScaleF32(&self.ctx, function, output.buffer, shared.buffer, weights[0].buffer, routed.buffer, weights[1].buffer, weights[2].buffer, residual.buffer, scalar.buffer, rows, request.dim, request.eps, request.round_bf16);
     self.stats.launch_norm += 1;
     return output.intoTensor();
 }
@@ -30992,6 +30596,7 @@ fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeR
 
 fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.second_input != null) return logScaledHeadNormPair(self, request);
     var output = try bf16Output(self, request.rows, @as(usize, request.heads) * request.dim, false);
     defer output.deinit();
     const norm: @import("head_norm_bf16.zig").Request = .{
@@ -31019,6 +30624,45 @@ fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormReq
         plan_frame_mod.breakStepFor(self, "head norm rows");
     }
     try self.head_norm.run(&self.ctx, norm);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+/// Both planes of a paired request in one launch of the pair program,
+/// whose planes each run `run`'s per-head arithmetic.
+fn logScaledHeadNormPair(self: *CudaCompute, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
+    const second = request.second_input orelse return null;
+    // Reference arithmetic has no device-position pair program.
+    if (self.head_norm.reference_arithmetic) return null;
+    const first_values = try checkedMul(@as(usize, request.rows) * request.heads, request.dim);
+    const second_values = try checkedMul(@as(usize, request.rows) * request.heads, request.second_dim);
+    var output = try bf16Output(self, 1, first_values + second_values, false);
+    defer output.deinit();
+    const common: @import("head_norm_bf16.zig").Request = .{
+        .input = tensorFromCt(request.input).buffer,
+        .output = try output.buffer.borrowRange(0, first_values * 2),
+        .gamma = if (request.gamma) |t| tensorFromCt(t).buffer else .{},
+        .rows = request.rows,
+        .heads = request.heads,
+        .dim = request.dim,
+        .position = request.position,
+        .log_floor = request.log_floor,
+        .log_alpha = request.log_alpha,
+        .clip = request.clip,
+        .eps = request.epsilon,
+    };
+    var other = common;
+    other.input = tensorFromCt(second).buffer;
+    other.output = try output.buffer.borrowRange(first_values * 2, second_values * 2);
+    other.gamma = if (request.second_gamma) |t| tensorFromCt(t).buffer else .{};
+    other.dim = request.second_dim;
+    other.clip = request.second_clip;
+    // As `logScaledHeadNormOp`: a decode step's row reads its position
+    // from the step's words.
+    const bank = plan_frame_mod.stepScalars(self, request.position);
+    if (bank != null and request.rows != 1) plan_frame_mod.breakStepFor(self, "head norm rows");
+    try self.head_norm.runPair(&self.ctx, common, other, if (request.rows == 1) bank orelse .{} else .{});
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
     return result;
@@ -31180,6 +30824,40 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         try self.grouped_bf16.routeSum(&self.ctx, fused_output.buffer, route_rows, request.total, k, request.hidden_size);
         self.stats.launch_linear += 2;
         return fused_output.intoTensor();
+    }
+    if (!staged and !self.grouped_bf16_unpaired and request.packed_gate_up and activation_id <= 1) {
+        // A canvas: gate, up and the tanh GELU product in one paired tile,
+        // written as the BF16 rows the down projection rounds its input to;
+        // the down projection reads them and the route sum is unchanged, so
+        // the output keeps the F32 chain's bits with two launches and the
+        // F32 gate, up and product rows gone.
+        const g: grouped_bf16_mod.Module.Grouping = .{ .sorted = grouping.sorted, .tiles = grouping.tiles, .tile_count = grouping.tile_count, .max_tiles = grouping.max_tiles };
+        var activated = try allocDeviceBuffer(self, try checkedMul(try checkedMul(routes, request.inter_size), @sizeOf(u16)));
+        defer releaseDeviceBuffer(self, &activated);
+        try self.grouped_bf16.gatedPaired(&self.ctx, g, activated, input.buffer, gate_w.buffer, request.hidden_size, request.inter_size, k);
+        var projected = try OwnedF32Output.alloc2(self, routes, request.hidden_size, try checkedMul(routes, request.hidden_size));
+        defer projected.deinit();
+        try self.grouped_bf16.run(&self.ctx, .{
+            .output = projected.buffer,
+            .input = activated,
+            .weight = down_w.buffer,
+            .sorted = grouping.sorted,
+            .tiles = grouping.tiles,
+            .tile_count = grouping.tile_count,
+            .max_tiles = grouping.max_tiles,
+            .routes_per_input = 0,
+            .in_dim = request.inter_size,
+            .out_dim = request.hidden_size,
+            .source_out_dim = request.hidden_size,
+            .row_offset = 0,
+            .paired = true,
+            .bf16_input = true,
+        });
+        self.stats.launch_linear += 2;
+        var summed = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
+        defer summed.deinit();
+        try self.kernels.launchRouteReduce(&self.ctx, summed.buffer, projected.buffer, weights.buffer, request.total, k, request.hidden_size);
+        return summed.intoTensor();
     }
     var gate = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
     defer gate.deinit();
@@ -32507,16 +32185,9 @@ fn sourceSpatialPool(self: *CudaCompute, input: *const CudaTensor, bias: buffer_
     return output.intoTensor();
 }
 
-fn runEmbeddingGemma2VisionTowerOp(ctx: *anyopaque, input_ct: CT, sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT {
-    return runEmbeddingGemma2VisionTowerImpl(ctx, input_ct, sequence, null, grid_x, grid_y, batch, control);
-}
 fn sourceVisionGeometryOp(ctx: *anyopaque) ops.SourceVisionGeometry {
     const self: *const CudaCompute = @ptrCast(@alignCast(ctx));
     return if (self.visionExecutionAvailable()) .source_padded else .legacy_dense;
-}
-
-fn runEmbeddingGemma2SourceVisionTowerOp(ctx: *anyopaque, input_ct: CT, sequence: usize, source_sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT {
-    return runEmbeddingGemma2VisionTowerImpl(ctx, input_ct, sequence, source_sequence, grid_x, grid_y, batch, control);
 }
 
 /// Shared reduced BSHD encoder schedule: optional cuDNN then the existing
@@ -32842,8 +32513,12 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     const f16_requested = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true);
     // The explicit native plan supplies the reduced-storage contract. Keep
     // ordinary F32 callers and the historical SM89 selector precedence intact.
-    const planned_f16 = allow_planned_f16 and f16_shape and f16_requested and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
+    // EmbeddingGemma 2's planned tower asks for the reduced schedule: F16
+    // operands (three more mantissa bits than the BF16 attention its
+    // resident tower ran) with F32 softmax and accumulation.
+    const embedding_gemma2_f16 = allow_planned_f16 and self.capability_profile == .embedding_gemma2 and self.ctx.info.compute_major >= 8;
+    const planned_f16 = allow_planned_f16 and f16_shape and f16_requested and (embedding_gemma2_f16 or (self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false)));
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
     // Width-72 vision attention, and reduced-precision attention past 8,192
     // keys at any tile width (an image at its largest budget: 9,882 patches),
@@ -32876,7 +32551,11 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     // other than the generic kernel, which recomputes every score for each
     // output channel (an E2B image at 1,098 tokens, 9,882 patches: 190 s on
     // a GB10).
-    if (!planned_f16 and (cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) or seq_len > 8192) and seq_len >= 512) {
+    // EmbeddingGemma 2 shapes the F16 tiles decline take the vendor F32
+    // score and value products, not the one-row-per-CTA kernel below.
+    const f32_tiled = cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) or
+        self.capability_profile == .embedding_gemma2;
+    if (!planned_f16 and (f32_tiled or seq_len > 8192) and seq_len >= 512) {
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, video_batch_after_first, false)) |result| return result;
     }
     // Reuse the full-precision encoder kernel's warp-reduced scores. The
@@ -35259,6 +34938,67 @@ fn conv1d(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_cha
     return reshapeOp(ctx, result, &shape);
 }
 
+/// `linear` / `linearNoBias` with TF32 tensor-core compute off: operands,
+/// products and sums in F32. Null (generic `linear` is already F32) unless
+/// the model runtime set `tf32_projections`.
+fn linearStrictF32(ctx: *anyopaque, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.tf32_projections) return null;
+    self.tf32_projections = false;
+    defer self.tf32_projections = true;
+    return if (bias) |value| try linear(ctx, input, weight, value, rows, in_dim, out_dim) else try linearNoBias(ctx, input, weight, rows, in_dim, out_dim);
+}
+
+/// A pointwise (1x1, stride one, no padding, one group) convolution over
+/// NCHW as one F32 SGEMM per image: `out[oc, pixels] = bias[oc] +
+/// weight[oc, ic] * input[ic, pixels]`, read and written channel-major, so
+/// neither operand is transposed. The output starts as the broadcast bias and
+/// the product accumulates onto it. False when not admitted.
+fn pointwiseConv2dVendor(
+    self: *CudaCompute,
+    output: buffer_mod.DeviceBuffer,
+    input: buffer_mod.DeviceBuffer,
+    weight: buffer_mod.DeviceBuffer,
+    bias: buffer_mod.DeviceBuffer,
+    batch: usize,
+    in_channels: usize,
+    out_channels: usize,
+    height: usize,
+    width: usize,
+    kernel_h: usize,
+    kernel_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    padding_h: usize,
+    padding_w: usize,
+    groups: usize,
+) !bool {
+    if (!self.pointwise_conv_vendor or groups != 1 or kernel_h != 1 or kernel_w != 1 or stride_h != 1 or stride_w != 1 or padding_h != 0 or padding_w != 0) return false;
+    if (in_channels < 64 or out_channels < 64) return false;
+    const blas = if (self.graph_blas) |*value| value else return false;
+    const pixels = try checkedMul(height, width);
+    const image = try checkedMul(out_channels, pixels);
+    const total = try checkedMul(batch, image);
+    if (total > std.math.maxInt(u32) or pixels > std.math.maxInt(c_int) or in_channels > std.math.maxInt(c_int) or out_channels > std.math.maxInt(c_int)) return false;
+    var input_dims: [8]u32 = @splat(1);
+    var output_dims: [8]u32 = @splat(1);
+    var axes: [8]u32 = @splat(0);
+    input_dims[0] = @intCast(out_channels);
+    output_dims[0] = @intCast(batch);
+    output_dims[1] = @intCast(out_channels);
+    output_dims[2] = @intCast(pixels);
+    axes[0] = 1;
+    try self.kernels.launchPrimitiveBroadcastF32(&self.ctx, output, bias, out_channels, total, input_dims, output_dims, axes, 1, 3);
+    try self.ctx.makeCurrent();
+    for (0..batch) |index| {
+        const out_ptr: *anyopaque = @ptrFromInt(output.ptr + index * image * @sizeOf(f32));
+        const in_ptr: *const anyopaque = @ptrFromInt(input.ptr + index * in_channels * pixels * @sizeOf(f32));
+        try blas.matrix(self.ctx.stream, out_ptr, @ptrFromInt(weight.ptr), in_ptr, out_channels, in_channels, pixels, false, false, true);
+    }
+    self.stats.launch_linear += batch;
+    return true;
+}
+
 fn conv2d(
     ctx: *anyopaque,
     input: CT,
@@ -35294,6 +35034,7 @@ fn conv2d(
     var output = try OwnedF32Output.alloc(self, &.{ @as(i64, @intCast(batch)), @as(i64, @intCast(out_channels)), @as(i64, @intCast(out_h)), @as(i64, @intCast(out_w)) }, out_count);
     defer output.deinit();
     const device = output.buffer;
+    if (try pointwiseConv2dVendor(self, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, batch, in_channels, out_channels, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w, groups)) return output.intoTensor();
     if (self.capability_profile == .embedding_gemma2 and (self.embedding_gemma2.policy.audio_conv_gemm or self.embedding_gemma2.policy.audio_conv_bf16) and groups == 1 and kernel_h == 3 and kernel_w == 3 and stride_h == 2 and stride_w == 2 and padding_h == 1 and padding_w == 1 and batch <= 65535) {
         const bf16 = self.embedding_gemma2.policy.audio_conv_bf16 and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor);
         try (try self.encoderMultimodalModule()).launchAudioConv(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, batch, in_channels, out_channels, height, width, bf16);
@@ -37076,18 +36817,11 @@ pub const vtable: ops.ComputeBackend.VTable = .{
         },
         .vision = .{
             .tryUnmaskedRetrieval = &sdpaEmbeddingGemma2Vision,
-            .encoderTower = &runEmbeddingGemma2VisionTowerOp,
             .sourceGeometry = &sourceVisionGeometryOp,
-            .sourceEncoderTower = &runEmbeddingGemma2SourceVisionTowerOp,
             .imagePatchesInto = &preprocessEmbeddingGemma2ImagePatchesIntoOp,
             .imagePatches = &preprocessEmbeddingGemma2ImagePatchesOp,
         },
-        .audio_execution = .{
-            .workspaceChoice = &groupedAudioWorkspaceChoice,
-            .workspaceBytes = &groupedAudioWorkspaceBytes,
-            .execute = &audioExecutionOp,
-            .storage = &sourceAudioStorageOp,
-        },
+        .audio_execution = .{ .storage = &sourceAudioStorageOp },
         .audio_attention = .{
             .localRelativeInto = &localRelativeAttentionIntoOp,
         },
@@ -37187,6 +36921,10 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .linearAdd = &linearAdd,
     .linearPlanned = &linearPlanned,
     .linearNoBias = &linearNoBias,
+    .linearStrictF32 = &linearStrictF32,
+    .relativeShiftAttention = &relativeShiftAttentionF32Op,
+    .convReluDepthwise2d = &convReluDepthwise2dOp,
+    .gatedDepthwiseSilu = &gatedDepthwiseSiluOp,
     .linearPackedNamed = &embeddingGemma2PackedNamed,
     .linearNoBiasPlanned = &linearNoBiasPlanned,
     .linearNoBiasPair = &linearNoBiasPair,
@@ -37271,6 +37009,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .rmsNormHeadsRope = &rmsNormHeadsRope,
     .rmsNormBare = &rmsNormBare,
     .rmsNormTriple = &rmsNormTripleOp,
+    .rmsNormProjectionInput = &rmsNormProjectionInput,
+    .rmsNormTripleProjection = &rmsNormTripleProjection,
     .parallelFfnPostResidual = &parallelFfnPostResidualOp,
     .multiStreamGatedRead = &multiStreamGatedReadOp,
     .multiStreamGatedWrite = &multiStreamGatedWriteOp,
@@ -37299,6 +37039,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
     .cacheAttentionRows = &cacheAttentionRowsOp,
+    .decodeAttentionRows = &decodeAttentionRowsOp,
     .residentStage = &residentStageOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,
@@ -38484,6 +38225,33 @@ test "attention match CUDA fitted attention settled per step replays one recorde
         defer if (exec != null) ctx.destroyGraphExec(exec);
         var recorded: [2][6]u64 = undefined;
         var recordings: usize = 0;
+        // F64 oracle of the three heads: every row ever held, with the
+        // window applied at attention time (the split size changes the
+        // F32 summation order, so the kernels are checked against it).
+        const OracleRow = struct { position: u64, end: u64, bias: f64, key: f64, value: f64 };
+        var oracle: [3]std.ArrayList(OracleRow) = .{ .empty, .empty, .empty };
+        defer for (&oracle) |*rows| rows.deinit(a);
+        for (fixture.donors, 0..) |donor, d| for (donor.heads, 0..) |head, h| {
+            for (head.positions, head.coverage_ends, head.bias, head.keys, head.values) |position, end, b, k, v|
+                try oracle[d * 2 + h].append(a, .{ .position = position, .end = end, .bias = b, .key = k, .value = v });
+        };
+        const attendOracle = struct {
+            fn run(rows: []const OracleRow, query: f64, qp: u64, window: u64) f64 {
+                const first: u64 = if (window != 0 and qp >= window - 1) qp - (window - 1) else 0;
+                var maximum: f64 = -std.math.inf(f64);
+                for (rows) |row| if (row.end != 0 and row.end - 1 <= qp and row.position <= qp and (window == 0 or row.position >= first)) {
+                    maximum = @max(maximum, query * row.key + row.bias);
+                };
+                var mass: f64 = 0;
+                var sum: f64 = 0;
+                for (rows) |row| if (row.end != 0 and row.end - 1 <= qp and row.position <= qp and (window == 0 or row.position >= first)) {
+                    const p = @exp(query * row.key + row.bias - maximum);
+                    mass += p;
+                    sum += p * row.value;
+                };
+                return sum / mass;
+            }
+        }.run;
         for (4..604) |position| {
             const step: f32 = @floatFromInt(position);
             const k_rows: [2]f32 = .{ @sin(step * 0.37), @cos(step * 0.11) };
@@ -38533,6 +38301,14 @@ test "attention match CUDA fitted attention settled per step replays one recorde
             try planned_out1.copyToHost(ctx, std.mem.sliceAsBytes(actual[2..3]));
             try ctx.synchronize();
             for (expected, actual) |want, got| try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            for (0..3) |h| {
+                const kv: usize = if (h == 2) 0 else h;
+                const k: f64 = if (precision == .f16) @as(f16, @floatCast(k_rows[kv])) else k_rows[kv];
+                const v: f64 = if (precision == .f16) @as(f16, @floatCast(v_rows[kv])) else v_rows[kv];
+                try oracle[h].append(a, .{ .position = position, .end = position + 1, .bias = 0, .key = k, .value = v });
+            }
+            const oracle_out = [3]f64{ attendOracle(oracle[0].items, q_rows[0], position, 0), attendOracle(oracle[1].items, q_rows[1], position, 0), attendOracle(oracle[2].items, q_rows[0], position, 3) };
+            for (oracle_out, expected) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4 * (1 + @abs(want)));
             for (eager_state.heads, planned_state.heads) |want, got| {
                 try std.testing.expectEqual(want.rows, got.rows);
                 try std.testing.expectEqual(want.start, got.start);
@@ -38542,8 +38318,8 @@ test "attention match CUDA fitted attention settled per step replays one recorde
             }
             try std.testing.expectEqual(eager_state.logical_length, planned_state.logical_length);
         }
-        // Layer 0 passed 256 and 512 kept rows: three split counts.
-        try std.testing.expectEqual(@as(usize, 3), recordings);
+        // Layer 0 grew to 604 kept rows: one recording per split count.
+        try std.testing.expectEqual(attention_match_decode.splitCount(604), recordings);
         try planned.checkPlannedStatus();
         // A recorded append of a non-finite row is reported after the fact.
         const bad: [2]f32 = .{ std.math.nan(f32), 0 };
@@ -39537,120 +39313,6 @@ test "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs" {
     try compute.ctx.synchronize();
     try std.testing.expectEqualSlices(u16, &inputs, &actual);
     try std.testing.expectEqual(plans, blas.tensor_core_plans.count());
-}
-
-test "embeddinggemma2 CUDA vision graphs replay fresh batches with bounded geometry ownership" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .embedding_gemma2) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer compute.deinit();
-    if (!cuda_artifact.hasBf16WmmaCodeFor(compute.ctx.info.compute_major, compute.ctx.info.compute_minor) or compute.cublaslt == null) return error.SkipZigTest;
-    // Preserve actual cold source arithmetic/library selection. These are
-    // only the four historical opt-ins this graph fixture intends to test.
-    compute.embedding_gemma2.policy.native_vision = true;
-    compute.embedding_gemma2.policy.packed_projections = true;
-    compute.embedding_gemma2.policy.fused_backbone = true;
-    compute.embedding_gemma2.policy.graph_replay = true;
-    // The source receiver below compares the tiled BF16 schedule's funded
-    // score workspace with the online native one; pin the tiled schedule
-    // over the configured register default (which funds none).
-    compute.embedding_gemma2.policy.prefix_rf_q64_k64 = false;
-    var zero = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 3072 * 768 * 2);
-    defer zero.free(&compute.ctx);
-    var ones = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 768 * 2);
-    defer ones.free(&compute.ctx);
-    defer {
-        compute.ctx.synchronize() catch {};
-        // Graphs must retire before their fixture weights.
-        compute.embedding_gemma2.execution.clear(a, &compute.ctx) catch {};
-        // These resident slots alias the two fixture-owned allocations below.
-        // Model teardown owns every resident slot regardless of owns_buffer;
-        // detach the aliases before zero/ones free their shared storage.
-        var weights = compute.resident_weights.valueIterator();
-        while (weights.next()) |weight| weight.buffer = .{};
-    }
-    const host = try a.alloc(u16, 3072 * 768);
-    defer a.free(host);
-    @memset(host, 0);
-    try zero.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(host));
-    @memset(host[0..768], 0x3f80);
-    try ones.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(host[0..768]));
-    const put = struct {
-        fn f(c: *CudaCompute, name: []const u8, shape: []const i64, buffer: buffer_mod.DeviceBuffer) !void {
-            const key = try c.allocator.dupe(u8, name);
-            errdefer c.allocator.free(key);
-            const owned_shape = try c.allocator.dupe(i64, shape);
-            errdefer c.allocator.free(owned_shape);
-            var count: usize = 1;
-            for (shape) |dim| count *= @intCast(dim);
-            try c.resident_weights.put(c.allocator, key, .{ .buffer = buffer, .dtype = .bf16, .shape = owned_shape, .elem_count = count, .owns_buffer = false });
-        }
-    }.f;
-    var names: embedding_gemma2_vision.WeightNameStorage = .{};
-    for (0..16) |layer| {
-        const w = try embedding_gemma2_vision.layerWeights(&names, layer);
-        inline for (.{ w.input_norm, w.post_attention_norm, w.pre_ffn_norm, w.post_ffn_norm }) |name| try put(&compute, name, &.{768}, ones);
-        inline for (.{ w.q_norm, w.k_norm }) |name| try put(&compute, name, &.{64}, ones);
-        inline for (.{ w.q, w.k, w.v, w.out }) |name| try put(&compute, name, &.{ 768, 768 }, zero);
-        inline for (.{ w.gate, w.up }) |name| try put(&compute, name, &.{ 3072, 768 }, zero);
-        try put(&compute, w.down, &.{ 768, 3072 }, zero);
-    }
-    const cb = compute.computeBackend();
-    var values: [18 * 768]f32 = undefined;
-    for (0..3) |iteration| {
-        @memset(&values, @as(f32, @floatFromInt(iteration + 1)) / 4);
-        const input = try cb.fromFloat32Shape(&values, &.{ 18, 768 });
-        defer cb.free(input);
-        const output = (try runEmbeddingGemma2VisionTowerOp(&compute, input, 9, 3, 3, 2, null)).?;
-        defer cb.free(output);
-        const actual = try cb.toFloat32(output, a);
-        defer a.free(actual);
-        // Zero branches leave the BF16 residual unchanged across all 16 layers.
-        try std.testing.expectEqualSlices(f32, &values, actual);
-    }
-    try std.testing.expectEqual(@as(u64, 2), compute.embedding_gemma2.vision_graph_replays);
-    try std.testing.expect(compute.embedding_gemma2.execution.arenas[0].geometry_ready);
-
-    // Exercise the actual sixteen-layer source receiver and its complete
-    // vendor/native graph lifecycles, not a fabricated graph or an alternate
-    // callback. Nonzero padded states must survive until the real pool boundary.
-    for ([_]bool{ false, true }) |source_native| {
-        try compute.embedding_gemma2.execution.clear(a, &compute.ctx);
-        compute.embedding_gemma2.policy.native_vision = source_native;
-        compute.embedding_gemma2.policy.packed_projections = !source_native;
-        compute.embedding_gemma2.policy.fused_backbone = false;
-        const replay_before = compute.embedding_gemma2.vision_graph_replays;
-        var source_values: [24 * 768]f32 = undefined;
-        for (0..3) |iteration| {
-            for (&source_values, 0..) |*value, index| {
-                const row = index / 768;
-                value.* = if (row % 12 >= 9) -@as(f32, @floatFromInt(iteration + 1)) / 4 else @as(f32, @floatFromInt(iteration + 1)) / 2;
-            }
-            const input = try cb.fromFloat32Shape(&source_values, &.{ 24, 768 });
-            defer cb.free(input);
-            const output = (try runEmbeddingGemma2SourceVisionTowerOp(&compute, input, 9, 12, 3, 3, 2, null)).?;
-            defer cb.free(output);
-            const actual = try cb.toFloat32(output, a);
-            defer a.free(actual);
-            try std.testing.expectEqualSlices(f32, &source_values, actual);
-        }
-        try std.testing.expectEqual(replay_before + 2, compute.embedding_gemma2.vision_graph_replays);
-        const source_arena = &compute.embedding_gemma2.execution.arenas[0];
-        try std.testing.expectEqual(@as(usize, 12), source_arena.sequence);
-        try std.testing.expectEqual(@as(u8, 1), source_arena.mask_kind);
-        try std.testing.expect(source_arena.geometry_ready);
-        try std.testing.expectEqual(!source_native, source_arena.buffers[10].len != 0);
-        const backing = source_arena.buffers[0];
-        try std.testing.expect(!backing.borrowed and backing.allocation_bytes == source_arena.bytes());
-        for (source_arena.buffers[1..]) |view| {
-            if (view.len == 0) continue;
-            try std.testing.expect(view.borrowed and view.allocation_token == null);
-            try std.testing.expect(view.ptr >= backing.ptr and view.ptr + view.len <= backing.ptr + backing.allocation_bytes);
-        }
-    }
 }
 
 test "embeddinggemma2 CUDA model constants keep independent admission through borrowers and allocation failures" {
@@ -42703,6 +42365,39 @@ test "CUDA request high-water reuse keeps repeated temporaries past the cache bu
         } else try std.testing.expect(fresh > 3);
         try synchronizeAndDrainDeferredDeviceFreesUnlocked(&compute);
     }
+}
+
+test "CUDA request high-water release keeps layers' temporaries and leaves none idle after the request" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    // An ordinary budget larger than the request's peak: without release,
+    // its idle buffers outlive the request.
+    compute.runtime_policy.temp_cache_mb = 64;
+    compute.request_high_water.enabled = true;
+    compute.request_high_water.release_idle = true;
+    const mb: usize = 1 << 20;
+    beginHighWaterRequest(&compute);
+    const before = compute.stats.device_alloc_calls;
+    const base = compute.ctx.device_allocations.snapshot().live;
+    var peak: usize = 0;
+    for (0..4) |_| {
+        var buffers: [3]buffer_mod.DeviceBuffer = undefined;
+        for (&buffers) |*buffer| buffer.* = try allocOperationScratch(&compute, 4 * mb);
+        peak = @max(peak, compute.ctx.device_allocations.snapshot().live - base);
+        for (&buffers) |*buffer| releaseDeviceBuffer(&compute, buffer);
+        peak = @max(peak, compute.ctx.device_allocations.snapshot().live -| compute.deferred_device_free_bytes - base);
+    }
+    // The layers still reuse the first layer's temporaries under its peak.
+    try std.testing.expectEqual(@as(usize, 3), compute.stats.device_alloc_calls - before);
+    try std.testing.expect(peak <= 12 * mb);
+    endHighWaterRequest(&compute);
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+    try synchronizeAndDrainDeferredDeviceFreesUnlocked(&compute);
 }
 
 test "CUDA head-major unmasked flash attention agrees with an F64 oracle at both widths" {
@@ -57632,257 +57327,6 @@ test "CUDA image cold recipe shares exact checked producer geometry and follows 
     try std.testing.expect((try compute.imageCacheLayout(resident)) == null);
 }
 
-test "CUDA audio learning cache state uses actual warm no-plan eligibility and only exact host metadata class" {
-    const CacheFunding = @import("prepared_cache.zig");
-    const plan_mod = @import("audio_execution_plan.zig");
-    var compute = metadataOnlyTestCompute();
-    const request: CacheFunding.Request = .{ .audio_learning = .{ .key = 71 } };
-    try std.testing.expect(!(try compute.cacheRequestState(request)).miss);
-    const declared: CacheFunding.Request = .{ .audio_learning = .{ .key = 71, .declared_cold = true } };
-    const cold_declaration = try compute.cacheRequestState(declared);
-    try std.testing.expect(cold_declaration.miss);
-    try std.testing.expectEqual(@sizeOf(plan_mod.Owner), cold_declaration.amounts.host_scratch_bytes);
-    compute.audio_plans.entries[0] = .{ .key = 71, .stamp = 1 };
-    try std.testing.expect(!(try compute.cacheRequestState(request)).miss);
-    compute.audio_plans.entries[0].warmed = true;
-    const cold = try compute.cacheRequestState(request);
-    try std.testing.expect(cold.miss);
-    try std.testing.expectEqualDeep(@import("../../runtime/tier/memory.zig").AdmissionAmounts{ .host_scratch_bytes = @sizeOf(plan_mod.Owner) }, cold.amounts);
-    const owner = try plan_mod.Owner.create(std.testing.allocator);
-    defer owner.destroyUnusedOutsideExecution();
-    compute.audio_plans.entries[0].owner = owner;
-    try std.testing.expect((try compute.cacheRequestState(request)).miss);
-    owner.managed = true;
-    try std.testing.expect(!(try compute.cacheRequestState(request)).miss);
-    compute.audio_plans.entries[0].owner = null;
-    compute.audio_plans.entries[0].disabled = true;
-    try std.testing.expect(!(try compute.cacheRequestState(request)).miss);
-}
-
-test "CUDA cold F32 audio declaration validates each source of the prospective packed projection" {
-    const a = std.testing.allocator;
-    var compute = metadataOnlyTestCompute();
-    compute.ctx.info.compute_major = 12;
-    compute.embedding_gemma2.policy.packed_projections = true;
-    defer compute.resident_weights.deinit(a);
-    var recipe = std.mem.zeroes(CudaCompute.CacheFunding.AudioRecipe);
-    recipe.hidden = 4;
-    recipe.blocks = 1;
-    recipe.packed_layers = 1;
-    var names: [3][128]u8 = undefined;
-    const weights = try audioPackedQkvNames(&names, 0);
-    var dims = [_]i64{ 4, 4 };
-    for (weights, 0..) |name, i| {
-        try std.testing.expect((try groupedAudioWorkspaceBytes(&compute, .{ .f32_plan = recipe })) == null);
-        try compute.resident_weights.put(a, name, .{
-            .buffer = .{ .ptr = 0x1000 + 0x100 * i, .len = 64 },
-            .dtype = if (i == 0) .f32 else .bf16,
-            .shape = &dims,
-            .elem_count = 16,
-        });
-    }
-    try std.testing.expectEqual(@as(?usize, 0), try groupedAudioWorkspaceBytes(&compute, .{ .f32_plan = recipe }));
-    compute.resident_weights.getPtr(weights[0]).?.buffer.len = 63;
-    try std.testing.expect((try groupedAudioWorkspaceBytes(&compute, .{ .f32_plan = recipe })) == null);
-}
-
-test "CUDA rejected audio declaration selects observed admission for its exact generation" {
-    const schedule = @import("../../execution/audio_schedule.zig");
-    var compute = metadataOnlyTestCompute();
-    var recipe = std.mem.zeroes(schedule.AudioRecipe);
-    recipe.count = 2;
-    recipe.frames = .{ 12, 16, 0, 0 };
-    recipe.blocks = 12;
-    recipe.hidden = 32;
-    recipe.heads = 4;
-    recipe.context_left = 13;
-
-    var segments: [2]usize = undefined;
-    const rows = try recipe.rowsAndSegments(&segments);
-    var shapes: [schedule.ExecutionInputs.count][2]i64 = undefined;
-    const metadata = try schedule.ExecutionInputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-    const source_key = recipe.key(&segments, 0, recipe.blocks);
-    const workspace = schedule.WorkspaceDeclaration.init(&.{.{ .allocate = rows * recipe.hidden * @sizeOf(f32) }}, 0);
-    const base = try compute.audioCacheBase(workspace.cacheKey(source_key), metadata[0..schedule.ExecutionInputs.cuda_count], null);
-    var invalid = recipe;
-    invalid.count = @intCast(invalid.frames.len + 1);
-    try std.testing.expectError(error.InvalidPreparedAudioRecipe, groupedAudioWorkspaceChoice(&compute, invalid));
-    try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .compile);
-    compute.audio_plans.entries[0] = .{
-        .key = base.key,
-        .stamp = 1,
-        .disabled = true,
-        .declaration = .{ .source_key = source_key, .packed_layers = recipe.packed_layers, .fingerprint = workspace.fingerprint },
-    };
-    try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .observe);
-    var changed_pack = recipe;
-    changed_pack.packed_layers ^= 1;
-    try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, changed_pack)) == .compile);
-    try std.testing.expectEqual(@as(u64, 0), compute.audio_plans.clock);
-    compute.embedding_gemma2.execution.weight_generation += 1;
-    try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .compile);
-}
-
-test "CUDA grouped F32 audio declaration requires a resident dense projection span" {
-    var compute = metadataOnlyTestCompute();
-    compute.resident_weights = .empty;
-    defer compute.resident_weights.deinit(std.testing.allocator);
-    const physical: @import("../../execution/grouped_audio_block.zig").Physical = .{ .linear = .{
-        .name = "audio.projection",
-        .rows = 3,
-        .width = 32,
-        .columns = 16,
-        .source_bf16 = false,
-    } };
-    try std.testing.expect(try groupedAudioWorkspaceBytes(&compute, physical) == null);
-    var shape = [_]i64{ 16, 32 };
-    const weight = try compute.resident_weights.getOrPut(std.testing.allocator, physical.linear.name);
-    weight.value_ptr.* = .{ .dtype = .bf16, .shape = &shape, .elem_count = 512, .buffer = .{ .ptr = 256, .len = 1024 } };
-    try std.testing.expectEqual(@as(?usize, 0), try groupedAudioWorkspaceBytes(&compute, physical));
-    weight.value_ptr.buffer.len -= 1;
-    try std.testing.expect(try groupedAudioWorkspaceBytes(&compute, physical) == null);
-    weight.value_ptr.buffer.len = 1024;
-    weight.value_ptr.dtype = .f16;
-    try std.testing.expect(try groupedAudioWorkspaceBytes(&compute, physical) == null);
-    weight.value_ptr.dtype = .bf16;
-    shape = .{ 32, 16 };
-    try std.testing.expect(try groupedAudioWorkspaceBytes(&compute, physical) == null);
-}
-
-test "CUDA grouped audio admission rejects an impossible mandatory workspace before execution" {
-    const Source = @import("local_relative_source.zig");
-    const clips = [_]usize{ 12, 25 };
-    var plans: [clips.len]Source.Plan = undefined;
-    const layout = try Source.planGroup(&plans, &clips, 37, 8, 128, 12, 24, 13);
-    var recipe: CudaCompute.CacheFunding.AudioRecipe = undefined;
-    recipe.source_bf16 = true;
-    recipe.hidden = 1024;
-    recipe.heads = 8;
-    recipe.chunk = 12;
-    recipe.context_left = 13;
-    recipe.context_right = 0;
-    const output = 37 * 1024 * @sizeOf(f32);
-    var bindings: CudaCompute.AudioCacheBase = .{ .key = 0, .input_bytes = CudaCompute.AudioPlan.limit - layout.bytes - 4 * output, .output_bytes = output };
-    try std.testing.expect(try CudaCompute.audioWorkspaceLowerBoundFits(recipe, &clips, 37, bindings));
-    bindings.input_bytes += @import("../../execution/stream_workspace.zig").alignment;
-    try std.testing.expect(bindings.fitsArena());
-    try std.testing.expect(!try CudaCompute.audioWorkspaceLowerBoundFits(recipe, &clips, 37, bindings));
-
-    recipe.source_bf16 = false;
-    recipe.intermediate = 4096;
-    const ffn_bytes = 37 * recipe.intermediate * @sizeOf(f32);
-    bindings.input_bytes = CudaCompute.AudioPlan.limit - ffn_bytes;
-    try std.testing.expect(try CudaCompute.audioWorkspaceLowerBoundFits(recipe, &clips, 37, bindings));
-    bindings.input_bytes += @import("../../execution/stream_workspace.zig").alignment;
-    try std.testing.expect(bindings.fitsArena());
-    try std.testing.expect(!try CudaCompute.audioWorkspaceLowerBoundFits(recipe, &clips, 37, bindings));
-}
-
-test "CUDA audio capacity decline leaves the learned plan cache untouched" {
-    const Run = struct {
-        fn call(_: *anyopaque, _: []const CT) !CT {
-            return error.UnexpectedAudioDispatch;
-        }
-    };
-    var compute = metadataOnlyTestCompute();
-    compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2.policy = .{ .audio_graph = true };
-    compute.ctx.driver.fns.cuStreamIsCapturing = null;
-    const rows = 8192;
-    const width = 1024;
-    var dimensions = [_]i64{ rows, width };
-    var hidden: CudaTensor = .{
-        .buffer = .{ .ptr = 0x1000, .len = rows * width * @sizeOf(f32) },
-        .dtype = .f32,
-        .shape = &dimensions,
-        .elem_count = rows * width,
-    };
-    var recipe: CudaCompute.CacheFunding.AudioRecipe = undefined;
-    recipe.source_bf16 = true;
-    recipe.hidden = width;
-    recipe.heads = 8;
-    recipe.chunk = 12;
-    recipe.context_left = 13;
-    recipe.context_right = 0;
-    const geometry: ops.ComputeBackend.GroupedAudioGeometry = .{
-        .recipe = &recipe,
-        .segments = &.{ rows / 2, rows / 2 },
-        .rows = rows,
-    };
-    const inputs = [_]CT{@ptrCast(&hidden)};
-    try std.testing.expect((try audioExecutionOp(&compute, 1, &inputs, &compute, Run.call, .{ .geometry = geometry })) == null);
-    try std.testing.expectEqual(@as(u64, 0), compute.audio_plans.clock);
-    try std.testing.expect(!compute.audio_execution_active);
-}
-
-test "CUDA audio declines local capture ownership before any SDK query" {
-    const Run = struct {
-        fn call(_: *anyopaque, _: []const CT) !CT {
-            return error.UnexpectedAudioDispatch;
-        }
-    };
-    var compute = metadataOnlyTestCompute();
-    compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2.policy = .{ .audio_graph = true };
-    compute.audio_execution_active = false;
-    compute.execution_scope = null;
-    const inputs = [_]CT{@ptrFromInt(16)};
-    for ([_]bool{ false, true }) |context_owned| {
-        compute.debug_cuda_graph_capture_active = !context_owned;
-        compute.ctx.debug_graph_capture_active = context_owned;
-        try std.testing.expect((try audioExecutionOp(&compute, 1, &inputs, &compute, Run.call, .{})) == null);
-        try std.testing.expect(!compute.audio_execution_active);
-    }
-}
-
-test "CUDA audio rejects borrowed input as warm or learned publication" {
-    var compute = metadataOnlyTestCompute();
-    compute.allocator = std.testing.allocator;
-    compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2.policy = .{ .audio_graph = true };
-    compute.ctx.driver.fns.cuStreamIsCapturing = null;
-
-    var shape = [_]i64{4};
-    var input: CudaTensor = .{ .buffer = .{ .ptr = 0x1000, .len = 16 }, .shape = &shape, .elem_count = 4, .dtype = .f32 };
-    const base = try compute.audioCacheBase(71, &.{.{ .shape = &shape, .elements = 4 }}, null);
-    const Run = struct {
-        fn call(_: *anyopaque, inputs: []const CT) !CT {
-            return inputs[0];
-        }
-    };
-    for ([_]bool{ false, true }) |warmed| {
-        compute.audio_plans.entries[0] = .{ .key = base.key, .stamp = 1, .warmed = warmed };
-        try std.testing.expectError(error.AudioPlanChanged, audioExecutionOp(&compute, 71, &.{@ptrCast(&input)}, &compute, Run.call, .{}));
-        try std.testing.expectEqual(@as(usize, 1), input.resident_references.load(.acquire));
-        try std.testing.expect(compute.audio_plans.entries[0].owner == null);
-        try std.testing.expectEqual(warmed, compute.audio_plans.entries[0].disabled);
-        try std.testing.expect(compute.execution_scope == null and !compute.audio_execution_active);
-    }
-}
-
-test "CUDA warmed audio declines unfunded learning before borrowing inputs" {
-    var compute = metadataOnlyTestCompute();
-    compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2.policy = .{ .audio_graph = true };
-    compute.ctx.driver.fns.cuStreamIsCapturing = null;
-    var funding: @import("prepared_cache.zig").Funding = .{ .allocator = std.testing.allocator, .entries = &.{}, .state = .bound };
-    compute.ctx.prepared_cache_funding = &funding;
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    compute.allocator = failing.allocator();
-
-    var shape = [_]i64{4};
-    var input: CudaTensor = .{ .buffer = .{ .ptr = 0x1000, .len = 16 }, .shape = &shape, .elem_count = 4, .dtype = .f32 };
-    const base = try compute.audioCacheBase(71, &.{.{ .shape = &shape, .elements = 4 }}, null);
-    compute.audio_plans.entries[0] = .{ .key = base.key, .stamp = 1, .warmed = true };
-    const Run = struct {
-        fn call(_: *anyopaque, _: []const CT) !CT {
-            return error.UnexpectedAudioExecution;
-        }
-    };
-    try std.testing.expect(try audioExecutionOp(&compute, 71, &.{@ptrCast(&input)}, &compute, Run.call, .{}) == null);
-    try std.testing.expect(compute.audio_plans.entries[0].owner == null and !compute.audio_execution_active);
-}
-
 test "CUDA warm raw frontend five owners upgrade exact SDK addresses at full cap despite optional miss denial" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const Cache = @import("prepared_cache.zig");
@@ -58086,94 +57530,6 @@ test "CUDA vision arena qualification shares actual entry availability without t
     // The original entry's first profile veto precedes all other state reads.
     compute.capability_profile = .lightonocr3;
     try std.testing.expect(!compute.visionExecutionAvailable());
-}
-
-test "CUDA audio depthwise cold inventory validates actual floating source layout and exact twelve immutable keys" {
-    const Cache = @import("prepared_cache.zig");
-    var compute = metadataOnlyTestCompute();
-    compute.resident_weights = .empty;
-    defer compute.resident_weights.deinit(std.testing.allocator);
-    compute.capability_profile = .embedding_gemma2;
-    var recipe = std.mem.zeroes(Cache.AudioRecipe);
-    recipe.count = 2;
-    recipe.frames[0] = 99;
-    recipe.frames[1] = 99;
-    recipe.hidden = 1024;
-    recipe.output_hidden = 1536;
-    recipe.intermediate = 4096;
-    recipe.blocks = 12;
-    recipe.heads = 8;
-    recipe.mel_bins = 128;
-    recipe.conv_kernel = 5;
-    recipe.context_left = 13;
-    recipe.chunk = 12;
-    recipe.depthwise_cached = true;
-    var names: [12][256]u8 = undefined;
-    var source_shape = [_]i64{ 1024, 1, 5 };
-    for (0..12) |layer| {
-        var logical_storage: [128]u8 = undefined;
-        const logical = try Cache.AudioRecipe.depthwiseWeightName(&logical_storage, layer);
-        const name = try @import("../../architectures/gemma4_hf_weights.zig").resolve(&names[layer], logical);
-        // Metadata-only fixture: never dereference or dispatch this SDK address.
-        try compute.resident_weights.put(std.testing.allocator, name, .{ .dtype = .bf16, .shape = &source_shape, .elem_count = 5120, .buffer = .{ .ptr = 0x1000 + layer * 0x10000, .len = 10240 }, .owns_buffer = false, .owns_shape = false });
-        const request = (try compute.audioDepthwiseCacheRequest(recipe, layer)).?;
-        var expected_key: [256]u8 = undefined;
-        const expected = try Cache.AudioRecipe.depthwiseKey(&expected_key, logical, 5, 1024);
-        try std.testing.expectEqualStrings(expected, request.constant.name.slice());
-        try std.testing.expectEqual(@as(usize, 20480), request.constant.bytes);
-        try std.testing.expect(request.constant.name.len < 256);
-        const source = compute.resident_weights.getPtr(name).?;
-        for ([_]tensor_mod.DType{ .f32, .f16, .bf16 }) |dtype| {
-            source.dtype = dtype;
-            source.buffer.len = try dtype.byteCount(5120);
-            try std.testing.expect(try compute.audioDepthwiseCacheRequest(recipe, layer) != null);
-        }
-        source.quant_type = .{ .known = .Q8_0 };
-        try std.testing.expect(try compute.audioDepthwiseCacheRequest(recipe, layer) == null);
-        source.quant_type = null;
-        source.dtype = .i32;
-        try std.testing.expect(try compute.audioDepthwiseCacheRequest(recipe, layer) == null);
-        source.dtype = .bf16;
-        source.buffer.len = 10239;
-        try std.testing.expect(try compute.audioDepthwiseCacheRequest(recipe, layer) == null);
-        source.buffer.len = 10240;
-        source.elem_count = 5119;
-        try std.testing.expect(try compute.audioDepthwiseCacheRequest(recipe, layer) == null);
-        source.elem_count = 5120;
-    }
-    var requests: [128]Cache.Request = undefined;
-    var builder = Cache.Builder{ .storage = &requests };
-    try compute.appendAudioCacheWorkload(recipe, &builder);
-    try std.testing.expectEqual(@as(usize, 38), builder.len); // original26 +exact12
-    var count: usize = 0;
-    for (builder.workload().requests) |request| if (request == .constant and std.mem.startsWith(u8, request.constant.name.slice(), "audio_tower.prepared.depthwise.v1.")) {
-        count += 1;
-        try std.testing.expectEqual(@as(usize, 20480), request.constant.bytes);
-    };
-    try std.testing.expectEqual(@as(usize, 12), count);
-    // Full optional packed/frontend declaration remains below actual128 slots.
-    recipe.frontend_device = true;
-    recipe.packed_layers = (1 << 12) - 1;
-    compute.embedding_gemma2.policy.packed_projections = true;
-    var packed_builder = Cache.Builder{ .storage = &requests };
-    try compute.appendAudioCacheWorkload(recipe, &packed_builder);
-    try std.testing.expectEqual(@as(usize, 53), packed_builder.len); // 38+3frontend+12QKV
-
-    recipe.source_bf16 = true;
-    recipe.graph_allowed = true;
-    recipe.host_ops_empty = true;
-    compute.embedding_gemma2.policy.audio_graph = true;
-    const output_bytes = (try recipe.rows()) * recipe.hidden * @sizeOf(f32);
-    const events = [_]CudaCompute.AudioPlan.Plan.Declaration{.{ .allocate = output_bytes }};
-    recipe.workspace = ops.ComputeBackend.AudioWorkspaceDeclaration.init(&events, 0);
-    var declared_builder = Cache.Builder{ .storage = &requests };
-    try compute.appendAudioCacheWorkload(recipe, &declared_builder);
-    const work = declared_builder.workload().requests;
-    const metadata = work[work.len - 2];
-    const arena_request = work[work.len - 1];
-    try std.testing.expect(metadata.audio_learning.declared_cold);
-    try std.testing.expectEqual(output_bytes, arena_request.arena.sizes[1]);
-    try std.testing.expectEqual(@as(u64, 0), compute.audio_plans.clock);
 }
 
 test "CUDA prompt lookup batch retains decode projection math and restores prefill on exit" {
@@ -60549,446 +59905,6 @@ test "source linear bank metadata reuses only its audio owner or exact captured 
     try std.testing.expect(scope.valid and scope.cursor == plan.event_count);
 }
 
-test "source linear arena precondition refuses retained ordinary storage before any opaque CUDA access" {
-    const plan_mod = @import("audio_execution_plan.zig");
-    var scope = plan_mod.Scope{ .recipe = .{ .bound = undefined }, .base = 0x8000 };
-    var compute = metadataOnlyTestCompute();
-    compute.execution_scope = &scope;
-    compute.source_linear_scratch = .{ .active = true, .buffer = .{ .ptr = 16, .len = 256 } };
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, SourceLinearTemporary.acquireDeclared(&compute, 256, 256, true));
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 16), compute.source_linear_scratch.buffer.ptr);
-    try std.testing.expect(compute.source_linear_scratch.active and !compute.source_linear_scratch.in_use);
-    var plan: plan_mod.Plan = .{};
-    try plan.declareScratch(256);
-    scope = try plan_mod.Scope.bind(&plan, try plan.layout(256), 0x8000, 512);
-    compute.source_linear_scratch.buffer.ptr = 0x8000;
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, SourceLinearTemporary.acquireDeclared(&compute, 256, 256, true));
-    compute.source_linear_scratch.buffer.ptr = 0x7000;
-    var captured = try SourceLinearTemporary.acquireDeclared(&compute, 256, 256, true);
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0x8100), captured.bank.ptr);
-    captured.deinit(&compute);
-    try std.testing.expect(scope.complete());
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0x7000), compute.source_linear_scratch.buffer.ptr);
-    compute.source_linear_scratch.buffer.ptr = 16;
-    // A learning scope may not allocate/free while capture is active.
-    var learning: plan_mod.Plan = .{};
-    scope = plan_mod.Scope.observe(&learning);
-    compute.debug_cuda_graph_capture_active = true;
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, SourceLinearTemporary.acquireDeclared(&compute, 256, 256, false));
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 16), compute.source_linear_scratch.buffer.ptr);
-}
-
-test "public source audio linear recreates input bank through actual learning capture and replay" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (@import("libraries.zig").Policy.current() == .off) return error.SkipZigTest;
-    var compute = CudaCompute.initWithKernelJitForProfile(std.testing.allocator, .{}, .embedding_gemma2) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    if (try cb.sourceScalarStorage(.audio) != .bf16) return error.SkipZigTest;
-    compute.embedding_gemma2.policy.audio_graph = true;
-    const identity_values = [_]f32{ 1, 0, 0, 1 };
-    const identity = try cb.fromFloat32Shape(&identity_values, &.{ 2, 2 });
-    defer cb.free(identity);
-    const Run = struct {
-        cb: ops.ComputeBackend,
-        calls: usize = 0,
-        output_pointer: driver_mod.CUdeviceptr = 0,
-        fn cancel(_: *anyopaque, _: []const CT) !CT {
-            return error.Cancelled;
-        }
-
-        fn call(raw: *anyopaque, inputs: []const CT) !CT {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            const result = (try self.cb.tryBf16SourceOperation(&.{ .linear = .{ .input = inputs[0], .weight = inputs[1], .rows = 2, .width = 2, .columns = 2 } })) orelse return error.SourceArithmeticUnavailable;
-            self.output_pointer = tensorFromCt(result).buffer.ptr;
-            return result;
-        }
-    };
-    const transfer_audit = @import("../../execution/transfer_audit.zig");
-    var run = Run{ .cb = cb };
-    var held: [2]?CT = @splat(null);
-    defer for (held) |entry| if (entry) |output| cb.free(output);
-    for (0..7) |iteration| {
-        if (iteration >= 4) {
-            for (&compute.embedding_gemma2.execution.arenas) |*arena| {
-                if (arena.kind != .audio or arena.graph == null) continue;
-                arena.replay_samples = if (iteration == 6) 0 else 2;
-                arena.eager_samples = 0;
-                arena.timing_replay = null;
-            }
-        }
-        const values: [4]f32 = @splat(@floatFromInt(iteration + 1));
-        const input = try cb.fromFloat32Shape(&values, &.{ 2, 2 });
-        defer cb.free(input);
-        try std.testing.expect(try cb.audioStorage(true));
-        var storage_live = true;
-        defer if (storage_live) {
-            _ = cb.audioStorage(false) catch false;
-        };
-        // Real public source projection recreates the bank before EVERY graph
-        // invocation, including the third/capture and fourth/replay calls.
-        const projected = (try cb.tryBf16SourceOperation(&.{ .linear = .{ .input = input, .weight = identity, .rows = 2, .width = 2, .columns = 2 } })) orelse return error.SourceArithmeticUnavailable;
-        defer cb.free(projected);
-        const ordinary_pointer = compute.source_linear_scratch.buffer.ptr;
-        try std.testing.expect(ordinary_pointer != 0 and compute.source_linear_scratch.active);
-        if (iteration == 2) {
-            // Learning is complete. A cancelled recording must leave no
-            // input staging copies, and the next recording can still succeed.
-            var observation = @import("../../execution/runtime_observation.zig").Scope.init();
-            defer observation.deinit();
-            const copies_before = compute.stats.d2d_bytes;
-            try std.testing.expectError(error.Cancelled, cb.audioExecution(0x303, &.{ projected, identity }, &run, Run.cancel));
-            try std.testing.expectEqual(copies_before, compute.stats.d2d_bytes);
-            const entries = observation.snapshot().backend_entries;
-            for (entries.records[0..entries.count]) |entry| {
-                if (entry.family == .audio_execution and entry.backend == .cuda) {
-                    try std.testing.expectEqual(@as(u64, 1), entry.failed_returns);
-                    break;
-                }
-            } else return error.TestUnexpectedResult;
-        }
-        if (iteration == 3) {
-            const Cancelled = struct {
-                fn requested(_: ?*anyopaque) bool {
-                    return true;
-                }
-            };
-            const copies_before = compute.stats.d2d_bytes;
-            const replays_before = compute.audio_graph_replays;
-            const calls_before = run.calls;
-            try std.testing.expectError(error.Cancelled, audioExecutionOp(&compute, 0x303, &.{ projected, identity }, &run, Run.call, .{
-                .control = .{ .cancellation = .{ .is_cancelled_fn = Cancelled.requested } },
-            }));
-            try std.testing.expectEqual(copies_before, compute.stats.d2d_bytes);
-            try std.testing.expectEqual(replays_before, compute.audio_graph_replays);
-            try std.testing.expectEqual(calls_before, run.calls);
-        }
-        const before_calls = run.calls;
-        var transfers = transfer_audit.Audit{};
-        const observation = @import("../../execution/runtime_observation.zig");
-        var route_observation = observation.Scope.init();
-        defer route_observation.deinit();
-        var workspace_observation: @import("../../execution/runtime_observation.zig").KernelScope = .{};
-        const output = observed: {
-            workspace_observation.begin();
-            defer _ = workspace_observation.finish();
-            try transfer_audit.begin(&transfers);
-            defer transfer_audit.end();
-            break :observed (try cb.audioExecution(0x303, &.{ projected, identity }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-        };
-        const retain_output = iteration == 3 or iteration == 4;
-        defer if (!retain_output) cb.free(output);
-        if (retain_output) held[iteration - 3] = output;
-        const expected_route: observation.CudaAudio = switch (iteration) {
-            0 => .{ .warmed = 1 },
-            1 => .{ .learned = 1 },
-            2 => .{ .recorded_and_launched = 1 },
-            3, 6 => .{ .replayed = 1 },
-            else => .{ .eager_assigned = 1 },
-        };
-        try std.testing.expectEqualDeep(expected_route, route_observation.snapshot().cuda_audio orelse return error.TestUnexpectedResult);
-        try std.testing.expect(compute.source_linear_scratch.active);
-        if (iteration >= 2) {
-            const workspace = workspace_observation.cuda_audio_workspace orelse return error.TestUnexpectedResult;
-            const expected_workspace_route: observation.CudaAudioWorkspace.Route = switch (iteration) {
-                2 => .recorded_and_launched,
-                3, 6 => .replayed,
-                else => .eager_assigned,
-            };
-            try std.testing.expectEqual(expected_workspace_route, workspace.route);
-            try std.testing.expectEqual(.observed, workspace.plan_origin);
-            try std.testing.expect(workspace.planned_events > 0);
-            try std.testing.expect(workspace.planned_arena_bytes <= workspace.bound_arena_bytes);
-            try std.testing.expect(workspace.planned_terminal_bytes <= workspace.bound_terminal_bytes);
-            if (iteration == 3 or iteration == 6) try std.testing.expect(workspace.bound_input_bytes != 0);
-            if (iteration == 4 or iteration == 5) try std.testing.expectEqual(@as(usize, 0), workspace.bound_input_bytes);
-            if (expected_workspace_route == .eager_assigned) {
-                try std.testing.expect(workspace.staged_inputs == null);
-            } else {
-                const staged = workspace.staged_inputs orelse return error.TestUnexpectedResult;
-                const expected_bytes = (tensorFromCt(projected).elem_count + tensorFromCt(identity).elem_count) * @sizeOf(f32);
-                try std.testing.expectEqual(expected_bytes, staged.copied_bytes);
-                try std.testing.expectEqual(@as(usize, 0), staged.reused_bytes);
-            }
-        } else try std.testing.expect(workspace_observation.cuda_audio_workspace == null);
-        if (iteration == 2) {
-            try std.testing.expectEqual(ordinary_pointer, compute.source_linear_scratch.buffer.ptr);
-            try std.testing.expectEqual(@as(u64, 1), compute.audio_arena_executes);
-        }
-        if (iteration == 3 or iteration == 6) {
-            try std.testing.expectEqual(before_calls, run.calls); // actual replay bypasses host body
-            const expected_copies: u64 = if (compute.ctx.driver.fns.cuMemcpyBatchAsync != null and compute.ctx.stream != null) 2 else 3;
-            try std.testing.expectEqual(expected_copies, transfers.device_copy_calls);
-            try std.testing.expectEqual(@as(u64, 3 * @sizeOf([4]f32)), transfers.device_copy_bytes);
-            try std.testing.expectEqual(@as(u64, if (iteration == 3) 1 else 2), compute.audio_graph_replays);
-            try std.testing.expectEqual(ordinary_pointer, compute.source_linear_scratch.buffer.ptr);
-        }
-        if (iteration == 4 or iteration == 5) {
-            try std.testing.expectEqual(before_calls + 1, run.calls);
-            try std.testing.expectEqual(@as(u64, 0), transfers.device_copy_calls);
-            try std.testing.expectEqual(run.output_pointer, tensorFromCt(output).buffer.ptr);
-            try std.testing.expectEqual(ordinary_pointer, compute.source_linear_scratch.buffer.ptr);
-        }
-        const actual = try cb.toFloat32(output, std.testing.allocator);
-        defer std.testing.allocator.free(actual);
-        try std.testing.expectEqualSlices(f32, &values, actual);
-        try std.testing.expect(try cb.audioStorage(false));
-        storage_live = false;
-        try std.testing.expect(!compute.source_linear_scratch.active and compute.source_linear_scratch.buffer.ptr == 0);
-    }
-    try std.testing.expect(tensorFromCt(held[0].?).buffer.ptr != tensorFromCt(held[1].?).buffer.ptr);
-    for (held, 4..) |entry, value| {
-        const held_values = try cb.toFloat32(entry.?, std.testing.allocator);
-        defer std.testing.allocator.free(held_values);
-        const expected: [4]f32 = @splat(@floatFromInt(value));
-        try std.testing.expectEqualSlices(f32, &expected, held_values);
-    }
-    // Neither dispatch route may read from its scratch or output bank as input.
-    for (&compute.embedding_gemma2.execution.arenas) |*arena| {
-        if (arena.kind != .audio or arena.graph == null) continue;
-        arena.eager_samples = 0;
-        arena.timing_replay = null;
-        const copies_before = compute.stats.d2d_bytes;
-        const replays_before = compute.audio_graph_replays;
-        for (arena.buffers[0..2]) |bank| {
-            var alias: CudaTensor = .{
-                .buffer = try bank.borrowRange(0, @sizeOf([4]f32)),
-                .shape = @constCast(&[_]i64{ 2, 2 }),
-                .elem_count = 4,
-                .dtype = .f32,
-                .owns_buffer = false,
-                .owns_shape = false,
-            };
-            for ([_]u8{ 2, 0 }) |replay_samples| {
-                arena.replay_samples = replay_samples;
-                try std.testing.expect(try cb.audioExecution(0x303, &.{ &alias, identity }, &run, Run.call) == null);
-            }
-        }
-        try std.testing.expectEqual(copies_before, compute.stats.d2d_bytes);
-        try std.testing.expectEqual(replays_before, compute.audio_graph_replays);
-        break;
-    } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 5), run.calls);
-    try std.testing.expectEqual(@as(u64, 5), compute.audio_arena_executes);
-
-    // A separate key learns the same operations but obtains a separate,
-    // prepared output allocation for its actual capture and replay.
-    const key = 0x304;
-    try std.testing.expect(try cb.audioStorage(true));
-    defer _ = cb.audioStorage(false) catch false;
-    for (0..2) |_| {
-        const result = (try cb.audioExecution(key, &.{ identity, identity }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-        cb.free(result);
-    }
-    const metadata: CudaCompute.AudioCacheInput = .{ .shape = &.{ 2, 2 }, .elements = 4 };
-    const base = try compute.audioCacheBase(key, &.{ metadata, metadata }, null);
-    const entry = compute.audioPlanFor(base) orelse return error.TestUnexpectedResult;
-    const request = CudaCompute.audioArenaRequest(entry.executableFor(base) orelse return error.TestUnexpectedResult);
-    const output_bytes = request.arena.sizes[1];
-    try std.testing.expect(output_bytes != 0);
-    const funding = try @import("prepared_cache.zig").Funding.createWithAllocator(std.testing.allocator, .{ .requests = &.{request} });
-    defer funding.finishOutsideExecution();
-    const domain = try @import("../../runtime/tier/admission_domain.zig").Domain.create();
-    defer domain.release();
-    const pin = domain.pin();
-    defer pin.release();
-    funding.admission = .{ .controller = &domain.controller, .limits = .{}, .check_live_memory = false };
-    try funding.noteMiss(0, .{ .backend_scratch_bytes = request.arena.sizes[0] + output_bytes }, 0);
-    funding.state = .snapped;
-    try funding.fundOutsideExecution(&pin);
-
-    var sink = try @import("../../execution/retirement_sink.zig").Ref.create();
-    defer sink.release();
-    var guard = try sink.enter();
-    var guard_open = true;
-    defer if (guard_open) guard.finish();
-    var epoch = try guard.retainEpoch();
-    defer epoch.release();
-    const invocation = @import("../../execution/invocation_context.zig").Context{ .cleanup = .{ .boundary = &epoch } };
-    var scoped = cb;
-    scoped.call_context = &invocation;
-    {
-        try funding.bind(&epoch);
-        compute.ctx.prepared_cache_funding = funding;
-        defer CudaCompute.unbindCacheFunding(&scoped, &compute, funding);
-        const recorded = (try scoped.audioExecution(key, &.{ identity, identity }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-        defer scoped.free(recorded);
-        try std.testing.expect(tensorFromCt(recorded).storage_retirement != null);
-    }
-    var transfers = transfer_audit.Audit{};
-    const direct = observed: {
-        try transfer_audit.begin(&transfers);
-        defer transfer_audit.end();
-        break :observed (try scoped.audioExecution(key, &.{ identity, identity }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-    };
-    var direct_live = true;
-    defer if (direct_live) scoped.free(direct);
-    try std.testing.expect(tensorFromCt(direct).storage_retirement != null);
-    try std.testing.expectEqual(@as(u64, 2 * @sizeOf([4]f32)), transfers.device_copy_bytes);
-    const updated = try cb.fromFloat32Shape(&.{ 2, 3, 4, 5 }, &.{ 2, 2 });
-    defer cb.free(updated);
-    const eager = (try scoped.audioExecution(key, &.{ updated, identity }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-    defer cb.free(eager);
-    try std.testing.expect(tensorFromCt(eager).buffer.ptr != tensorFromCt(direct).buffer.ptr);
-
-    var handoff_transfers = transfer_audit.Audit{};
-    const handoff = observed: {
-        try transfer_audit.begin(&handoff_transfers);
-        defer transfer_audit.end();
-        const view = try reshapeOp(&compute, direct, &.{ 2, 2 });
-        defer scoped.free(view);
-        try std.testing.expect(view != direct);
-        try std.testing.expectEqual(tensorFromCt(direct).buffer.ptr, tensorFromCt(view).buffer.ptr);
-        break :observed (try scoped.audioExecution(key, &.{ view, identity }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-    };
-    defer cb.free(handoff);
-    try std.testing.expect(tensorFromCt(handoff).buffer.ptr != tensorFromCt(direct).buffer.ptr);
-    try std.testing.expectEqual(@as(u64, 0), handoff_transfers.device_copy_bytes);
-    const handoff_values = try cb.toFloat32(handoff, std.testing.allocator);
-    defer std.testing.allocator.free(handoff_values);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0, 1 }, handoff_values);
-
-    const Borrowed = struct {
-        fn call(_: *anyopaque, inputs: []const CT) !CT {
-            return inputs[0];
-        }
-    };
-    // Holding the captured publication selects assigned eager execution.
-    // A rejected callback must leave the borrowed view and source untouched.
-    try std.testing.expectError(error.AudioPlanChanged, scoped.audioExecution(key, &.{ updated, identity }, &run, Borrowed.call));
-    try std.testing.expect(compute.execution_scope == null and !compute.audio_execution_active);
-
-    try compute.embedding_gemma2.execution.clear(compute.allocator, &compute.ctx);
-    try std.testing.expectEqual(output_bytes, domain.controller.snapshot().backend_scratch_bytes);
-    const direct_values = try cb.toFloat32(direct, std.testing.allocator);
-    defer std.testing.allocator.free(direct_values);
-    try std.testing.expectEqualSlices(f32, &identity_values, direct_values);
-    const eager_values = try cb.toFloat32(eager, std.testing.allocator);
-    defer std.testing.allocator.free(eager_values);
-    try std.testing.expectEqualSlices(f32, &.{ 2, 3, 4, 5 }, eager_values);
-    scoped.free(direct);
-    direct_live = false;
-    try std.testing.expectEqual(output_bytes, domain.controller.snapshot().backend_scratch_bytes);
-    guard.finish();
-    guard_open = false;
-    // The domain worker may already own the ready refund when poll runs.
-    const deadline = std.Io.Clock.awake.now(std.testing.io).addDuration(.fromSeconds(2));
-    while (domain.controller.snapshot().backend_scratch_bytes != 0 and std.Io.Clock.awake.now(std.testing.io).nanoseconds < deadline.nanoseconds) {
-        _ = @import("../../execution/resource_retirement.zig").poll();
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expectEqual(@as(usize, 0), domain.controller.snapshot().backend_scratch_bytes);
-}
-
-test "CUDA cold audio declaration dispatches before any learning invocation" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (@import("libraries.zig").Policy.current() == .off) return error.SkipZigTest;
-    var compute = CudaCompute.initWithKernelJitForProfile(std.testing.allocator, .{}, .embedding_gemma2) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    if (try cb.sourceScalarStorage(.audio) != .bf16) return error.SkipZigTest;
-    compute.embedding_gemma2.policy.audio_graph = true;
-    const identity_values = [_]f32{ 1, 0, 0, 1 };
-    const identity = try cb.fromFloat32Shape(&identity_values, &.{ 2, 2 });
-    defer cb.free(identity);
-    const Run = struct {
-        fn call(raw: *anyopaque, inputs: []const CT) !CT {
-            const backend: *const ops.ComputeBackend = @ptrCast(@alignCast(raw));
-            const projected = (try backend.tryBf16SourceOperation(&.{ .linear = .{ .input = inputs[0], .weight = inputs[1], .rows = 2, .width = 2, .columns = 2 } })) orelse return error.SourceArithmeticUnavailable;
-            defer backend.free(projected);
-            const publication = (try backend.tryBf16SourceOperation(&.{ .clamp = .{ .input = projected, .max = 0.5 } })) orelse return error.SourceArithmeticUnavailable;
-            errdefer backend.free(publication);
-            const bounded = (try backend.tryBf16SourceOperation(&.{ .clamp = .{ .input = publication, .min = 0.25, .reuse_owned_input = true } })) orelse return error.SourceArithmeticUnavailable;
-            if (bounded != publication) {
-                backend.free(bounded);
-                return error.InvalidExecutionPlan;
-            }
-            return publication;
-        }
-    };
-    const cold_key = 0x304;
-    const inputs = [_]CT{ identity, identity };
-    const geometry: [2]CudaCompute.AudioCacheInput = @splat(.{ .shape = &.{ 2, 2 }, .elements = 4 });
-    const projection = try SourceLinearGeometry.resolve(2, null, 2, 2);
-    const publication_bytes = try checkedMul(projection.output_count, @sizeOf(f32));
-    const layout = try sourceLinearLayout(compute.ctx.info.compute_major, projection.rows, 2, 2, true, false);
-    const Workspace = ops.ComputeBackend.AudioWorkspaceDeclaration;
-    const workspace = Workspace.init(&.{
-        .{ .allocate = publication_bytes },
-        .{ .allocate_scratch = layout.bytes },
-        .{ .release = 1 },
-        .{ .allocate = publication_bytes },
-        .{ .release = 0 },
-    }, 2);
-    const bindings = try compute.audioCacheBase(workspace.cacheKey(cold_key), &geometry, null);
-    const executes_before = compute.audio_arena_executes;
-    const first = (try audioExecutionOp(&compute, cold_key, &inputs, @constCast(&cb), Run.call, .{
-        .workspace = workspace,
-    })) orelse return error.TestUnexpectedResult;
-    const entry = compute.audioPlanFor(bindings) orelse return error.TestUnexpectedResult;
-    const executable = entry.executableFor(bindings) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(executable.storage.external_output);
-    defer cb.free(first);
-    const values = try cb.toFloat32(first, std.testing.allocator);
-    defer std.testing.allocator.free(values);
-    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25, 0.25, 0.5 }, values);
-    try std.testing.expect(!entry.warmed);
-    try std.testing.expect(entry.owner.?.plan.origin == .declared);
-    try std.testing.expectEqual(executes_before + 1, compute.audio_arena_executes);
-    const changed = ops.ComputeBackend.AudioWorkspaceDeclaration.init(workspace.events, 0); // released output
-    try std.testing.expectError(error.InvalidExecutionPlan, audioExecutionOp(&compute, cold_key, &inputs, @constCast(&cb), Run.call, .{ .workspace = changed }));
-    try std.testing.expectEqual(executes_before + 1, compute.audio_arena_executes);
-    try std.testing.expect(entry.executableFor(bindings) != null);
-    const allocations = compute.stats.device_alloc_calls;
-    const bounded = (try cb.tryBf16SourceOperation(&.{ .clamp = .{ .input = first, .min = 0.25, .reuse_owned_input = true } })) orelse return error.TestUnexpectedResult;
-    defer if (bounded != first) cb.free(bounded);
-    try std.testing.expect(first == bounded);
-    try std.testing.expectEqual(allocations, compute.stats.device_alloc_calls);
-    const bounded_values = try cb.toFloat32(bounded, std.testing.allocator);
-    defer std.testing.allocator.free(bounded_values);
-    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25, 0.25, 0.5 }, bounded_values);
-
-    const changed_inputs = try cb.fromFloat32Shape(&.{ 0, 0.375, 1, 0.25 }, &.{ 2, 2 });
-    defer cb.free(changed_inputs);
-    const replay_before = compute.audio_graph_replays;
-    for (0..3) |_| {
-        const replayed = (try audioExecutionOp(&compute, cold_key, &.{ changed_inputs, identity }, @constCast(&cb), Run.call, .{
-            .workspace = workspace,
-        })) orelse return error.TestUnexpectedResult;
-        defer cb.free(replayed);
-        const actual = try cb.toFloat32(replayed, std.testing.allocator);
-        defer std.testing.allocator.free(actual);
-        try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.375, 0.5, 0.25 }, actual);
-    }
-    try std.testing.expect(compute.audio_graph_replays > replay_before);
-    try std.testing.expect(!entry.warmed);
-
-    // A separate, deliberately invalid publication exercises the actual
-    // capture rejection path. The failed key keeps only its fingerprint.
-    const Borrowed = struct {
-        fn call(_: *anyopaque, callback_inputs: []const CT) !CT {
-            return callback_inputs[0];
-        }
-    };
-    const rejected_key = cold_key + 1;
-    try std.testing.expect((try audioExecutionOp(&compute, rejected_key, &inputs, @constCast(&cb), Borrowed.call, .{
-        .workspace = workspace,
-    })) == null);
-    const rejected_base = try compute.audioCacheBase(workspace.cacheKey(rejected_key), &geometry, null);
-    const rejected = try compute.audio_plans.getWithCleanup(rejected_base.key, .{});
-    try std.testing.expect(rejected.disabled and rejected.owner == null);
-    try std.testing.expectEqual(rejected_key, rejected.declaration.?.source_key);
-    try std.testing.expectEqual(workspace.fingerprint, rejected.declaration.?.fingerprint);
-    try std.testing.expect(entry.executableFor(bindings) != null);
-}
-
 test "source GEMM row descriptors reject missing physical input before opaque CUDA access" {
     var compute = metadataOnlyTestCompute();
     var input: CudaTensor = .{ .buffer = .{ .ptr = 16, .len = 16 }, .dtype = .f32, .shape = @constCast(&[_]i64{ 2, 2 }), .elem_count = 4, .owns_buffer = false, .owns_shape = false };
@@ -61599,27 +60515,6 @@ test "CUDA source audio cold metadata requires retained convolution without prob
     try std.testing.expectEqual(ops.SourceScalarStorage.bf16, sourceScalarStorageOp(&compute, .linear));
 }
 
-test "efficient prefix vision capture preflight precedes weights allocation and provider access" {
-    var compute = metadataOnlyTestCompute();
-    compute.capability_profile = .embedding_gemma2;
-    compute.cublaslt = @as(@import("cublaslt.zig").CublasLt, undefined);
-    compute.ctx.info.compute_major = 8;
-    compute.ctx.info.compute_minor = 0;
-    compute.embedding_gemma2.policy = .{ .prefix_rf_q64_k64 = true };
-    var shape = [_]i64{ 2, 768 };
-    var input = CudaTensor{ .buffer = .{ .ptr = 0x1000, .len = 2 * 768 * 4 }, .dtype = .f32, .shape = &shape, .elem_count = 2 * 768 };
-    const ct: CT = @ptrCast(&input);
-    // The allocator, weight maps, module and driver remain poison. Each debug
-    // flag independently refuses external capture without reading any of them.
-    for ([_]bool{ false, true }) |context_flag| {
-        compute.debug_cuda_graph_capture_active = !context_flag;
-        compute.ctx.debug_graph_capture_active = context_flag;
-        try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, runEmbeddingGemma2SourceVisionTowerOp(&compute, ct, 1, 2, 1, 1, 1, null));
-        // Geometry errors retain precedence over capture/provider inspection.
-        try std.testing.expectError(error.InvalidEmbeddingGemma2VisionShape, runEmbeddingGemma2SourceVisionTowerOp(&compute, ct, 2, 2, 1, 1, 1, null));
-    }
-}
-
 test "efficient prefix source vision funds only the selected arena workspace" {
     var compute = metadataOnlyTestCompute();
     compute.ctx.info.compute_major = 8;
@@ -61661,64 +60556,6 @@ test "source bias workspace is a bounded borrowed view without owner transfer" {
     try std.testing.expectError(error.InvalidShape, sourceBiasWorkspaceView(.source_1mib, .{ .ptr = 0x100001, .len = 256 }));
     // Capping must not mask overflow in the original funded extent.
     try std.testing.expectError(error.InvalidShape, sourceBiasWorkspaceView(.source_1mib, .{ .ptr = 0x100000, .len = std.math.maxInt(usize) }));
-}
-
-test "source bias workspace policy isolates audio warm and arena plan identities" {
-    var compute = metadataOnlyTestCompute();
-    compute.embedding_gemma2.policy = .{ .audio_graph = true };
-    compute.embedding_gemma2.execution.weight_generation = 7;
-    compute.embedding_gemma2.constant_generation = 11;
-    compute.cublaslt_workspace_scratch.buffer.ptr = 0x100000;
-    const shape = [_]i64{ 1, 25, 1024 };
-    const inputs = [_]CudaCompute.AudioCacheInput{
-        .{ .shape = &.{3}, .elements = 3 },
-        .{ .shape = &shape, .elements = 25 * 1024 },
-    };
-    // Equal flattened dimensions and byte counts still describe different input ranks.
-    const rank_one: CudaCompute.AudioCacheInput = .{ .shape = &.{0}, .elements = 0 };
-    const rank_two: CudaCompute.AudioCacheInput = .{ .shape = &.{ 0, 0 }, .elements = 0 };
-    const ranks_a = try compute.audioCacheBase(42, &.{ rank_one, rank_two }, null);
-    const ranks_b = try compute.audioCacheBase(42, &.{ rank_two, rank_one }, null);
-    try std.testing.expect(ranks_a.key != ranks_b.key);
-    try std.testing.expectError(error.InvalidShape, compute.audioCacheBase(42, &.{.{ .shape = &.{ 2, 2 }, .elements = 3 }}, null));
-    try std.testing.expectError(error.InvalidShape, compute.audioCacheBase(42, &.{.{ .shape = &.{-1}, .elements = 0 }}, null));
-    // Context/driver/allocator remain poisoned: cache metadata has no SDK work.
-    var spans: [inputs.len]CudaCompute.AudioInputSpan = undefined;
-    const original = try compute.audioCacheBase(42, &inputs, &spans);
-    try std.testing.expectEqualDeep(try compute.audioCacheBase(42, &inputs, null), original);
-    try std.testing.expectEqualDeep(CudaCompute.AudioInputSpan{ .offset = 0, .bytes = 12 }, spans[0]);
-    try std.testing.expectEqualDeep(CudaCompute.AudioInputSpan{ .offset = 256, .bytes = 25 * 1024 * 4 }, spans[1]);
-    try std.testing.expectEqual(@as(usize, 256 + 25 * 1024 * 4), original.input_bytes);
-    var stale_owner: @import("audio_execution_plan.zig").Owner = .{ .allocator = std.testing.allocator, .plan = .{ .peak = std.math.maxInt(usize) } };
-    compute.audio_plans.entries[0] = .{ .key = original.key, .stamp = 1, .warmed = true, .owner = &stale_owner };
-    compute.embedding_gemma2.policy.source_bias_workspace = .source_1mib;
-    const candidate = try compute.audioCacheBase(42, &inputs, null);
-    try std.testing.expect(candidate.key != original.key);
-    try std.testing.expectEqual(original.input_bytes, candidate.input_bytes);
-    // The old plan would overflow funding if inspected under the new policy.
-    try std.testing.expect(compute.audioPlanFor(candidate) == null);
-    const Owner = @import("audio_execution_plan.zig").Owner;
-    var learned: Owner = .{ .allocator = std.testing.allocator };
-    learned.plan.allocate(1024, 0x1000);
-    try std.testing.expect(learned.seal(0x1000, original));
-    var updated: Owner = .{ .allocator = std.testing.allocator };
-    updated.plan.allocate(1024, 0x2000);
-    try std.testing.expect(updated.seal(0x2000, candidate));
-    try std.testing.expect(updated.executableFor(original) == null);
-    var changed = candidate;
-    changed.input_bytes += @import("../../execution/stream_workspace.zig").alignment;
-    try std.testing.expect(updated.executableFor(changed) == null);
-    changed = candidate;
-    changed.output_bytes += 4;
-    try std.testing.expect(updated.executableFor(changed) == null);
-    try std.testing.expectEqual(@as(usize, 12), updated.executableFor(candidate).?.bindings.output_bytes);
-    const old_arena = CudaCompute.audioArenaRequest(learned.executable.?);
-    const new_arena = CudaCompute.audioArenaRequest(updated.executable.?);
-    try std.testing.expect(old_arena.arena.grid_x != new_arena.arena.grid_x);
-    try std.testing.expectEqual(candidate.input_bytes, new_arena.arena.sizes[0]);
-    try std.testing.expectEqual(@as(usize, 1024), new_arena.arena.sizes[1]);
-    compute.audio_plans.entries[0] = .{ .key = candidate.key, .stamp = 1, .warmed = true, .owner = &updated };
-    try std.testing.expectEqualDeep(new_arena, CudaCompute.audioArenaRequest(compute.audioPlanFor(candidate).?.executableFor(candidate).?));
 }
 
 test "Decider CUDA packed allocation declines when only the individual weight fits" {
@@ -61890,7 +60727,7 @@ test "Decider CUDA tiled FFN matches separate operations across tile tails" {
             };
             defer cb.free(actual);
             if (rows == 2048 and @import("gated_projection.zig").supported(&compute.ctx, &compute.cublaslt.?) and
-                compute.runtime_policy.workspace_bytes == 0 and platform.env.getenvUsize("ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS") == null)
+                compute.runtime_policy.workspace_bytes == 0)
             {
                 // The separate path is numerically equivalent. Verify that
                 // the intended 18 panel epilogues actually ran.
@@ -63992,7 +62829,7 @@ test "CUDA route selection and the logit softcap read logits as BF16 values" {
     for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-4);
 }
 
-test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit for bit" {
+test "CUDA BF16 routed experts on paired canvas tiles (the gated pair and BF16 down rows) match the 64-row tiles bit for bit" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
@@ -64007,11 +62844,14 @@ test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit
     // threshold (64 an expert), so the canvas schedule runs. The router
     // favours a few experts so they take two to five 64-row tiles (odd and
     // even counts, so pairs and an unpaired last tile).
+    // The paired arm runs the gated pair (gate, up and the tanh GELU product
+    // as BF16 rows) and the BF16-input down tile; the 64-row arm the three
+    // F32 projections and `launchActivationMultiplyF32`. An odd number of
+    // 64-column blocks (192) covers a partial last pair of column tiles.
     const experts: usize = 32;
     const top_k: usize = 4;
-    const hidden: usize = 192;
-    const inner: usize = 128;
-    for ([_]usize{ 37, 256 }) |rows| {
+    for ([_][3]usize{ .{ 37, 192, 128 }, .{ 256, 192, 128 }, .{ 256, 256, 192 } }) |shape| {
+        const rows, const hidden, const inner = shape;
         var prng = std.Random.DefaultPrng.init(rows * 7 + 1);
         const random = prng.random();
         const x = try a.alloc(f32, rows * hidden);
@@ -64067,6 +62907,137 @@ test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit
         compute.grouped_bf16_unpaired = false;
         defer for (results) |r| a.free(r);
         try std.testing.expectEqualSlices(u32, @ptrCast(results[0]), @ptrCast(results[1]));
+    }
+}
+
+test "CUDA fused layer entries (shared-denominator norms, projection-input norm, branch-pair residual, activation product) keep the separate kernels' bits" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    for ([_][2]usize{ .{ 256, 2816 }, .{ 37, 1536 } }) |shape| {
+        const rows, const dim = shape;
+        var prng = std.Random.DefaultPrng.init(rows * 31 + dim);
+        const random = prng.random();
+        const host = try a.alloc(f32, rows * dim * 3);
+        defer a.free(host);
+        for (host) |*v| v.* = random.floatNorm(f32) * 3.0;
+        const weights_host = try a.alloc(f32, dim * 5);
+        defer a.free(weights_host);
+        for (weights_host) |*v| v.* = 1.0 + random.floatNorm(f32) * 0.25;
+        var inputs: [3]CT = undefined;
+        for (&inputs, 0..) |*t, i| t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host[i * rows * dim ..][0 .. rows * dim], &.{ @intCast(rows), @intCast(dim) }));
+        defer for (inputs) |t| cb.free(t);
+        var weights: [5]CT = undefined;
+        for (&weights, 0..) |*t, i| t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(weights_host[i * dim ..][0..dim], &.{@intCast(dim)}));
+        defer for (weights) |t| cb.free(t);
+        const scale = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{0.75}, &.{1}));
+        defer cb.free(scale);
+        const eps: f32 = 1e-6;
+        const Expect = struct {
+            fn same(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, want: CT, got: CT) !void {
+                const w = try backend.toFloat32(want, allocator);
+                defer allocator.free(w);
+                const g = try backend.toFloat32(got, allocator);
+                defer allocator.free(g);
+                try std.testing.expectEqualSlices(u32, @ptrCast(w), @ptrCast(g));
+            }
+        };
+        // Three norms of one row share its denominator.
+        const triple = (try cb.rmsNormTriple(inputs[0], weights[0], weights[1], weights[2], dim, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(triple.first);
+        defer cb.free(triple.second);
+        defer cb.free(triple.third);
+        for ([_]CT{ triple.first, triple.second, triple.third }, weights[0..3]) |got, weight| {
+            const want = try cb.rmsNorm(inputs[0], weight, dim, eps);
+            defer cb.free(want);
+            try Expect.same(cb, a, want, got);
+        }
+        // The same with the third result scaled after its weight and BF16
+        // copies of the first and third.
+        const factor: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+        const projection_triple = (try cb.rmsNormTripleProjection(&.{
+            .input = inputs[0],
+            .weights = .{ weights[0], weights[1], weights[2] },
+            .dim = dim,
+            .eps = eps,
+            .third_scale = factor,
+            .projection_input = .{ true, false, true },
+        })) orelse return error.TestUnexpectedResult;
+        defer cb.free(projection_triple.first);
+        defer cb.free(projection_triple.second);
+        defer cb.free(projection_triple.third);
+        try Expect.same(cb, a, triple.first, projection_triple.first);
+        try Expect.same(cb, a, triple.second, projection_triple.second);
+        const third_scaled = (try cb.multiplyScalar(triple.third, factor)) orelse return error.TestUnexpectedResult;
+        defer cb.free(third_scaled);
+        try Expect.same(cb, a, third_scaled, projection_triple.third);
+        // The projection-input norm: the norm's bits, and a BF16 projection
+        // over its mirror equals one over the staged F32 rows.
+        const mirrored = (try cb.rmsNormProjectionInput(inputs[1], weights[3], dim, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(mirrored);
+        const plain = try cb.rmsNorm(inputs[1], weights[3], dim, eps);
+        defer cb.free(plain);
+        try Expect.same(cb, a, plain, mirrored);
+        const out_dim: usize = 192;
+        const bank_host = try a.alloc(u16, out_dim * dim);
+        defer a.free(bank_host);
+        for (bank_host) |*w| w.* = @intCast(@as(u32, @bitCast(round(random.floatNorm(f32) * 0.05))) >> 16);
+        const bank = try compute.uploadBf16Bank(std.mem.sliceAsBytes(bank_host), null, null, .projection);
+        defer cb.free(bank);
+        const weight_bf16 = try compute.bf16BankSlice(bank, 0, &.{ @intCast(out_dim), @intCast(dim) }, .bf16);
+        defer cb.free(weight_bf16);
+        const over_plain = try cb.linearNoBias(plain, weight_bf16, rows, dim, out_dim);
+        defer cb.free(over_plain);
+        const over_mirror = try cb.linearNoBias(mirrored, weight_bf16, rows, dim, out_dim);
+        defer cb.free(over_mirror);
+        try Expect.same(cb, a, over_plain, over_mirror);
+        for ([_][2]CT{ .{ triple.first, projection_triple.first }, .{ third_scaled, projection_triple.third } }) |pair| {
+            const staged = try cb.linearNoBias(pair[0], weight_bf16, rows, dim, out_dim);
+            defer cb.free(staged);
+            const from_copy = try cb.linearNoBias(pair[1], weight_bf16, rows, dim, out_dim);
+            defer cb.free(from_copy);
+            try Expect.same(cb, a, staged, from_copy);
+        }
+        // Two post-normed branches, their sum's norm plus the residual, the
+        // scale and the BF16 residual stream, against the separate kernels.
+        const fused = (try cb.parallelFfnPostResidual(&.{
+            .shared = inputs[0],
+            .shared_weight = weights[0],
+            .routed = inputs[1],
+            .routed_weight = weights[1],
+            .combined_weight = weights[4],
+            .residual = inputs[2],
+            .dim = dim,
+            .eps = eps,
+            .output_scale = scale,
+            .round_bf16 = true,
+        })) orelse return error.TestUnexpectedResult;
+        defer cb.free(fused);
+        const first = try cb.rmsNorm(inputs[0], weights[0], dim, eps);
+        defer cb.free(first);
+        const second = try cb.rmsNorm(inputs[1], weights[1], dim, eps);
+        defer cb.free(second);
+        const sum = try cb.add(first, second);
+        defer cb.free(sum);
+        const scaled = (try cb.rmsNormAddOutputScaleTensor(sum, weights[4], inputs[2], scale, dim, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(scaled);
+        const rounded = (try cb.tryRoundBf16F32(scaled)) orelse return error.TestUnexpectedResult;
+        defer cb.free(rounded);
+        try Expect.same(cb, a, rounded, fused);
+        // The tanh GELU product in one pass.
+        const product = (try cb.activationMultiply(inputs[0], inputs[2], .gelu_new)) orelse return error.TestUnexpectedResult;
+        defer cb.free(product);
+        const activated = try cb.geluNew(inputs[0]);
+        defer cb.free(activated);
+        const separate = try cb.multiply(activated, inputs[2]);
+        defer cb.free(separate);
+        try Expect.same(cb, a, separate, product);
     }
 }
 

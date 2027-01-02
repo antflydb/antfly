@@ -29,6 +29,11 @@ pub const Entry = struct {
         pure, // An unread tensor can be dropped.
         write, // Ordered mutation with no result.
         query, // Fixed backend property, no segment boundary.
+        // Device math fed from and returned to host memory only (a loss
+        // gradient over downloaded logits): no tensor operand, so it runs at
+        // once on the wrapped backend, untranslated, without ending the
+        // pending segment.
+        host,
         readback, // Shared immutable weights can bypass pending work.
         stateful, // Optional answer depends on residency, never predict.
         borrowed, // Settle producers before translating nested operands.
@@ -206,6 +211,8 @@ pub fn entry(comptime op: Op) Entry {
         .linearResidual => .{ .behavior = .pure },
         .linearQuickGelu => .{ .behavior = .pure },
         .linearSilu => .{ .behavior = .pure },
+        .linearStrictF32 => .{ .behavior = .pure },
+        .convReluDepthwise2d => .{ .behavior = .pure },
         .geluNew => .{ .behavior = .pure },
         .concatRows2D => .{ .behavior = .pure },
         .reshape2D => .{ .behavior = .pure },
@@ -222,6 +229,7 @@ pub fn entry(comptime op: Op) Entry {
         .trainingAccumulateIntoManyF32 => .{ .behavior = .write, .trace = "trainingAccumulateIntoManyF32Op" },
         .trainingAdamWIntoManyF32 => .{ .behavior = .write, .trace = "trainingAdamWIntoManyF32Op" },
         .trainingGemmF32, .trainingVocabularyLossF32, .trainingNormsF32, .trainingAdamWStepF32, .trainingAllReduceF32 => .{ .behavior = .write },
+        .elementwiseLossGradient, .consistencyLossGradient, .listwiseLossGradient, .recordLossGradient => .{ .behavior = .host },
         else => .{},
     };
 }

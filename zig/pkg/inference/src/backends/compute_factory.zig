@@ -116,12 +116,6 @@ pub const MetalPolicy = struct {
     /// summation order than the serial one; declared by models whose tokens
     /// were checked under it.
     parallel_row_norms: bool = false,
-    /// Greedy steps screen a Q6_K vocabulary head through a Q4_0 copy of it
-    /// unless a long-prompt request is in flight
-    /// (`metal_runtime.Q6HeadScreen.proxy_by_default`); the environment
-    /// still forces either screen. Exact either way; the copy is memory
-    /// spent for speed, declared by models whose step it pays for.
-    greedy_head_screen: bool = false,
 };
 
 /// Exact caller allocator request for the ORIGINAL receiving-header
@@ -183,8 +177,6 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
         metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
         metal_runtime.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
         metal_runtime.antfly_metal_decode_runtime_set_parallel_row_norms(raw, @intFromBool(policy.parallel_row_norms));
-        const screen: metal_runtime.Q6HeadScreen = if (policy.greedy_head_screen) .proxy_by_default else .follow_environment;
-        _ = metal_runtime.antfly_metal_configure_q6_head_screen(raw, @backingInt(screen));
     }
     return compute.ownedComputeBackend();
 }
@@ -237,6 +229,10 @@ pub fn beginRequest(session: @import("session.zig").Session, backend: *const ops
 pub fn beginRequestWithCleanup(session: @import("session.zig").Session, backend: *const ops.ComputeBackend, current: @import("../execution/cleanup_context.zig").Context) !void {
     if (comptime build_options.enable_cuda) {
         if (backend.kind() == .cuda) {
+            // Beside another Whisper window of the model, its planned decode
+            // steps still relaunch frames over the request scratch a request
+            // boundary retires: the boundary waits for a window alone.
+            if (@import("../execution/architecture_session.zig").whisperRows(session)) |rows| if (rows.crowded()) return;
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.checkRequestCacheRetirement(backend);
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(backend.ptr));
             try compute.configureCacheAdmissionWithCleanup(if (session.run_admission) |admission| .{

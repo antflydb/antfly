@@ -4987,6 +4987,10 @@ pub const Node = struct {
     /// Three keeps every stage busy; a fourth would hold its run admission
     /// while it waited inside the model.
     pipelined_transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
+    /// Whisper transcriptions on CUDA run up to `shared_transcription_depth`
+    /// at once: their encoders take the model in turn and their greedy
+    /// decode steps run as one shared step (`execution/whisper_rows.zig`).
+    shared_transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
     /// Live streaming transcription sessions (voice API).
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
@@ -6875,6 +6879,7 @@ pub const Node = struct {
 
     const InklingCuda = @import("../architectures/inkling2_session.zig");
     const InklingMetal = @import("../architectures/inkling2_session_metal.zig");
+    const InklingOps = @import("../architectures/inkling2_ops_session.zig");
     const DiffusionGemma = @import("../architectures/diffusion_gemma_session.zig");
 
     const Qwen4Cuda = @import("../architectures/qwen4_session.zig");
@@ -6882,6 +6887,7 @@ pub const Node = struct {
         qwen4: *Qwen4Cuda.Runtime,
         cuda: *InklingCuda.Runtime,
         metal: *InklingMetal.Runtime,
+        ops: *InklingOps.Runtime,
         diffusion_cuda: *DiffusionGemma.Runtime(.cuda),
         diffusion_metal: *DiffusionGemma.Runtime(.metal),
 
@@ -6890,6 +6896,7 @@ pub const Node = struct {
                 if (DiffusionGemma.Runtime(.metal).fromSession(session)) |resident| return .{ .diffusion_metal = resident };
                 if (InklingMetal.Runtime.fromSession(session)) |resident| return .{ .metal = resident };
             }
+            if (InklingOps.Runtime.fromSession(session)) |planned| return .{ .ops = planned };
             if (comptime build_options.enable_cuda) {
                 if (DiffusionGemma.Runtime(.cuda).fromSession(session)) |resident| return .{ .diffusion_cuda = resident };
                 if (Qwen4Cuda.Runtime.fromSession(session)) |model| return .{ .qwen4 = model };
@@ -6903,6 +6910,7 @@ pub const Node = struct {
                 .qwen4 => Qwen4Cuda.max_active_requests,
                 .cuda => InklingCuda.max_active_requests,
                 .metal => InklingMetal.max_active_requests,
+                .ops => InklingOps.max_active_requests,
                 .diffusion_cuda, .diffusion_metal => DiffusionGemma.max_active_requests,
             };
         }
@@ -6910,7 +6918,7 @@ pub const Node = struct {
         fn unsupportedRequest(self: ResidentGenerator) anyerror {
             return switch (self) {
                 .qwen4 => error.UnsupportedQwen4Request,
-                .cuda, .metal => error.UnsupportedInkling2Request,
+                .cuda, .metal, .ops => error.UnsupportedInkling2Request,
                 .diffusion_cuda, .diffusion_metal => error.UnsupportedDiffusionOption,
             };
         }
@@ -6926,6 +6934,7 @@ pub const Node = struct {
                     .{ .metal = try InklingMetal.ServingPipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) }
                 else
                     unreachable,
+                .ops => |planned| .{ .ops = try InklingOps.Pipeline.init(allocator, planned, model.session, model.getTokenizer(), control, input, config, limit) },
                 .diffusion_cuda => |resident| if (comptime build_options.enable_cuda)
                     .{ .diffusion_cuda = try initDiffusionPipeline(.cuda, allocator, model, resident, control, limit, explicit_scratch_limit) }
                 else
@@ -6957,6 +6966,7 @@ pub const Node = struct {
         qwen4: Qwen4Cuda.Pipeline,
         cuda: InklingCuda.Pipeline,
         metal: InklingMetal.ServingPipeline,
+        ops: InklingOps.Pipeline,
         diffusion_cuda: DiffusionGemma.ServingPipeline(.cuda),
         diffusion_metal: DiffusionGemma.ServingPipeline(.metal),
 
@@ -6965,6 +6975,7 @@ pub const Node = struct {
                 .qwen4 => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .cuda => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .metal => |*pipeline| if (comptime build_options.enable_metal) pipeline.deinit() else unreachable,
+                .ops => |*pipeline| pipeline.deinit(),
                 .diffusion_cuda, .diffusion_metal => {},
             }
         }
@@ -6980,6 +6991,7 @@ pub const Node = struct {
                     generateWith(pipeline, input, config, stream)
                 else
                     unreachable,
+                .ops => |*pipeline| generateWith(pipeline, input, config, stream),
                 .diffusion_cuda => |*pipeline| if (comptime build_options.enable_cuda) generateWith(pipeline, input, config, stream) else unreachable,
                 .diffusion_metal => |*pipeline| if (comptime build_options.enable_metal) generateWith(pipeline, input, config, stream) else unreachable,
             };
@@ -7867,6 +7879,11 @@ pub const Node = struct {
             a4b_request,
         );
         defer allocator.free(text);
+        // Loading the model and its tokenizer freed large construction
+        // buffers (the GGUF vocabulary parse, the tokenizer's JSON tree) that
+        // the allocator keeps dirty in the process footprint until a
+        // pressure event; release them once the warm request is done.
+        _ = platform.allocator.reclaimUnusedProcessMemory();
         const elapsed_ms = elapsedMs(started_at_ns, embedTimingNowNs());
         std.log.info(
             "warmed inference generator model={s} elapsed_ms={d} resolve_ms={d} load_ms={d} setup_ms={d} generate_ms={d}",
@@ -10988,10 +11005,6 @@ pub const Node = struct {
             .packed_prefill_items = ctx.features.packed_prefill_items,
             .prepared_qwen_prefill_chunk_rows = ctx.features.prepared_prefill_chunk_rows,
             .packed_shared_frame = ctx.features.packed_shared_frame,
-            .single_frame_lighton_decode = ctx.features.single_frame,
-            .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
-            .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
-            .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
             .executor_sequence_control = if (platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL", ctx.features.executor_tail)) control else null,
             .execution_phase_waiters = if (ctx.phase_fair) &ctx.phase_waiters else null,
             .execution_phase_wake = if (ctx.gate_events and ctx.worker != null) &ctx.worker_wake else null,
@@ -13436,6 +13449,7 @@ pub const Node = struct {
         const lease = switch (kind) {
             .serial => self.transcription_turns.acquire(control, true, .{ .active = 1, .queued = limits.queued }),
             .pipelined => self.pipelined_transcription_turns.acquire(control, false, .{ .active = pipelinedTranscriptionDepth(), .queued = limits.queued }),
+            .shared => self.shared_transcription_turns.acquire(control, false, .{ .active = shared_transcription_depth, .queued = limits.queued }),
         };
         return lease catch |err| switch (err) {
             error.GenerationQueueFull => error.QueueFull,
@@ -13455,16 +13469,21 @@ pub const Node = struct {
         return std.math.clamp(depth, 1, 16);
     }
 
+    /// Whisper transcriptions whose decode steps share a step at once.
+    const shared_transcription_depth = 8;
+
     /// Which lane a transcription waits on.
     const TranscriptionTurn = enum {
-        /// One at a time (Whisper).
+        /// One at a time (Whisper on the CPU and Metal).
         serial,
         /// Encoder and decode of different requests overlap (Parakeet).
         pipelined,
+        /// Decode steps of different requests run as one (Whisper on CUDA).
+        shared,
 
         fn of(pipeline: *const TranscriberPipeline) TranscriptionTurn {
             return switch (pipeline.*) {
-                .whisper => .serial,
+                .whisper => |*whisper| if (session_factory.whisperRows(whisper.decoder) != null) .shared else .serial,
                 .parakeet => .pipelined,
             };
         }
@@ -32236,8 +32255,8 @@ pub const Node = struct {
         try appendPromMetric(&writer.writer, "antfly_inference_generation_started_total", "counter", "Generation execution slots acquired", generation_stats.started);
         try appendPromMetric(&writer.writer, "antfly_inference_generation_queue_rejected_total", "counter", "Requests rejected by the bounded generation queue", generation_stats.rejected);
         try appendPromMetric(&writer.writer, "antfly_inference_generation_queue_cancelled_total", "counter", "Cancelled or expired generation waiters removed from the queue", generation_stats.cancelled);
-        if (comptime build_options.enable_cuda) {
-            const inkling = @import("../architectures/inkling2_session.zig");
+        {
+            const inkling = @import("../architectures/inkling2_ops_session.zig");
             var paired_steps: u64 = 0;
             var batched_tokens: u64 = 0;
             for (loaded_snapshot.handles) |handle| {
@@ -32245,9 +32264,15 @@ pub const Node = struct {
                     paired_steps +|= model.pairedDecodeSteps();
                     batched_tokens +|= model.batchedDecodeTokens();
                 }
+                if (comptime build_options.enable_cuda) {
+                    if (@import("../architectures/inkling2_session.zig").Runtime.fromSession(handle.get().session)) |model| {
+                        paired_steps +|= model.pairedDecodeSteps();
+                        batched_tokens +|= model.batchedDecodeTokens();
+                    }
+                }
             }
-            try appendPromMetric(&writer.writer, "antfly_inference_inkling_paired_decode_steps_total", "counter", "Inkling CUDA decode steps that share a routed feed-forward batch across two sequences", paired_steps);
-            try appendPromMetric(&writer.writer, "antfly_inference_inkling_batched_decode_tokens_total", "counter", "Inkling CUDA tokens decoded in a shared routed feed-forward batch", batched_tokens);
+            try appendPromMetric(&writer.writer, "antfly_inference_inkling_paired_decode_steps_total", "counter", "Inkling decode steps that batch two or more sequences", paired_steps);
+            try appendPromMetric(&writer.writer, "antfly_inference_inkling_batched_decode_tokens_total", "counter", "Inkling tokens decoded in a batched step of two or more sequences", batched_tokens);
         }
         try generation_stats.queue_wait.render(&writer.writer, "antfly_inference_generation_queue_wait_seconds", "Time waiting for a generation slot before device-memory admission");
         try generation_stats.first_content.render(&writer.writer, "antfly_inference_generation_first_content_seconds", "Server-observed first public content availability including queue and prefill; excludes network transit");
@@ -51584,17 +51609,6 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
     // Repeated singleton calls qualify warmed host schedules across wrappers.
     // This optional run reports completed full-embedding latency, including
     // backbone execution, and checks every vector against the pinned oracle.
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-        const reference = parsed.value.object.get("cases").?.array.items[1];
-        for (0..14) |iteration| {
-            const start = platform.time.monotonicNs();
-            const result = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-            defer a.free(result.vector);
-            const elapsed = platform.time.monotonicNs() -| start;
-            for (reference.object.get("embedding").?.array.items, result.vector) |value, actual| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value.float)), actual, 1e-3);
-            std.debug.print("embeddinggemma2 audio_schedule iteration={d} completed_ns={d}\n", .{ iteration, elapsed });
-        }
-    }
     // Qualify the resident conformer cohort and pooled backbone against the
     // same pretrained audio oracle, including Metal's bounded frame pipeline.
     const audio_groups: [2]grouped.Group = @splat(.{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} });
@@ -51613,44 +51627,6 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
         for (vector, audio_expected) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, @as(f32, if (metal) 1e-3 else 1e-4));
         const similarity = try @import("antfly_decisions").scoring.cosine(vector, &audio_expected, 768);
         try std.testing.expect(similarity >= @as(f64, if (metal) 0.9999 else 0.99999));
-    }
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-        for (0..14) |iteration| {
-            const start = platform.time.monotonicNs();
-            const batch = try grouped.embedGroupCohort(a, loaded.session, loaded.getTokenizer(), &audio_groups, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null), &audio_errors);
-            defer {
-                freeDirectDenseVectors(a, batch.vectors);
-                a.free(batch.input_tokens);
-            }
-            for (batch.vectors, audio_errors) |vector, err| {
-                try std.testing.expectEqual(@as(?anyerror, null), err);
-                for (vector, audio_expected) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-            }
-            std.debug.print("embeddinggemma2 audio_cohort_schedule iteration={d} completed_ns={d}\n", .{ iteration, platform.time.monotonicNs() -| start });
-        }
-    }
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-        // CPU validation must finish even when another request owns execution.
-        var gate: std.atomic.Mutex = .unlocked;
-        try std.testing.expect(gate.tryLock());
-        defer gate.unlock();
-        var invalid_errors: [1]?anyerror = @splat(null);
-        const invalid = try grouped.embedAudios(a, loaded.session, loaded.getTokenizer(), &.{.{ .pcm = .{ .samples = &.{}, .sample_rate = 0 } }}, .{}, &gate, .{ .deadline_ns = platform.time.monotonicNs() + 250 * std.time.ns_per_ms }, &invalid_errors);
-        defer {
-            freeDirectDenseVectors(a, invalid.vectors);
-            a.free(invalid.input_tokens);
-        }
-        try std.testing.expectEqual(@as(?anyerror, error.UnsupportedAudioFormat), invalid_errors[0]);
-        // Exercise two admitted waves, CPU preparation ahead of execution,
-        // and independent vectors through the public audio cohort path.
-        const clips: [6]@import("../pipelines/audio_preparation.zig").Clip = @splat(.{ .bytes = audio_bytes });
-        const waves = try grouped.embedAudios(a, loaded.session, loaded.getTokenizer(), &clips, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null), null);
-        defer {
-            freeDirectDenseVectors(a, waves.vectors);
-            a.free(waves.input_tokens);
-        }
-        for (waves.vectors) |vector| for (vector, audio_expected) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-        std.debug.print("embeddinggemma2 audio_wave_schedule clips=6 gate_validation=true parity=true\n", .{});
     }
     if (metal and (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_COMPACT_FFN") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_STREAMED_ENCODER"))) {
         const architecture = @import("../architectures/embedding_gemma2.zig");
@@ -51836,92 +51812,6 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
         defer freeDirectDenseVectors(a, single.vectors);
         for (vector, single.vectors[0]) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, @as(f32, if (metal) 1e-3 else 1e-4));
     }
-    if (metal and (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_PIPELINED_VISION") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_FOLLOWUP") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_IMAGE_PREPARATION") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN"))) {
-        const Env = struct {
-            extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-            extern "c" fn unsetenv([*:0]const u8) c_int;
-        };
-        const followup = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_FOLLOWUP");
-        const image_preparation = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_IMAGE_PREPARATION");
-        const vision_plan = platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN");
-        const flag = if (vision_plan) "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN" else if (image_preparation) "ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION" else if (followup) "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP" else "ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_VISION";
-        const saved = if (platform.env.getenv(flag)) |old| try a.dupeSentinel(u8, old, 0) else null;
-        defer if (saved) |old| a.free(old);
-        defer {
-            if (saved) |old| {
-                _ = Env.setenv(flag, old, 1);
-            } else {
-                _ = Env.unsetenv(flag);
-            }
-        }
-        const plan_rasters: [4]readers_api.RasterImage = @splat(rasters[0]);
-        const benchmark_rasters = if (vision_plan) plan_rasters[0..] else rasters[0..2];
-        var samples: [2][7]u64 = undefined;
-        var reference: ?[][]f32 = null;
-        defer if (reference) |vectors| freeDirectDenseVectors(a, vectors);
-        for (0..9) |iteration| for (0..2) |phase| {
-            const route = phase ^ (iteration & 1);
-            try std.testing.expect(Env.setenv(flag, if (route == 0) "1" else "0", 1) == 0);
-            const started = platform.time.monotonicNs();
-            var timings = grouped.MediaTimings{};
-            const result = try grouped.embedRasters(a, loaded.session, loaded.getTokenizer(), benchmark_rasters, .{ .dimensions = 128, .timings = &timings }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-            if (vision_plan and route == 1) {
-                try std.testing.expect(timings.prepared_vision_attempts > 0);
-                try std.testing.expectEqual(@as(usize, 0), timings.vision_plan_fallbacks);
-            }
-            if (iteration >= 2) samples[route][iteration - 2] = platform.time.monotonicNs() -| started;
-            if (reference) |vectors| {
-                defer freeDirectDenseVectors(a, result.vectors);
-                for (vectors, result.vectors) |x, y| for (x, y) |u, v| try std.testing.expectApproxEqAbs(u, v, 1e-3);
-            } else reference = result.vectors;
-        };
-        for (&samples) |*values| std.mem.sort(u64, values, {}, std.sort.asc(u64));
-        std.debug.print("embeddinggemma2 vision_{s} reference_ns={d} optimized_ns={d} samples=7 parity=true\n", .{ if (vision_plan) "bounded_plan" else if (image_preparation) "image_preparation" else if (followup) "followup" else "pipeline", samples[0][3], samples[1][3] });
-    }
-    if (comptime @import("build_options").enable_metal) {
-        if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_FOLLOWUP")) {
-            var permit = try loaded.session.admit(.{ .batch = 1, .sequence = 8192, .host_preprocess_bytes = 64 * 1024 * 1024, .workspace_bytes = 2 * 1024 * 1024 * 1024, .output_bytes = 8192 * 512 * 4 });
-            defer permit.deinit();
-            const control = node.extractionExecutionControl(null);
-            const gate = loaded.embeddingExecutionLock();
-            if (gate) |mutex| try control.lock(mutex);
-            defer if (gate) |mutex| mutex.unlock();
-            var managed = try session_factory.getManagedComputeBackend(loaded.session, a, null, control);
-            defer managed.deinit();
-            try @import("../architectures/gemma4_projector.zig").qualifyEmbeddingGemma2VisionCancellation(&managed.backend, a, rasters[0]);
-        }
-    }
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN")) {
-        const pages: [4]readers_api.RasterImage = @splat(rasters[0]);
-        {
-            const Env = struct {
-                extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-                extern "c" fn unsetenv([*:0]const u8) c_int;
-            };
-            const flag = "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_WORKSPACE";
-            const saved = if (platform.env.getenv(flag)) |v| try a.dupeSentinel(u8, v, 0) else null;
-            defer if (saved) |v| a.free(v);
-            defer {
-                if (saved) |v| {
-                    _ = Env.setenv(flag, v, 1);
-                } else {
-                    _ = Env.unsetenv(flag);
-                }
-            }
-            try std.testing.expectEqual(@as(c_int, 0), Env.setenv(flag, "1", 1));
-            var timings = grouped.MediaTimings{};
-            const fallback = try grouped.embedRasters(a, loaded.session, loaded.getTokenizer(), pages[0..1], .{ .prepare_ahead = false, .timings = &timings }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-            defer freeDirectDenseVectors(a, fallback.vectors);
-            try std.testing.expectEqual(@as(usize, 1), timings.vision_plan_fallbacks);
-            for (fallback.vectors[0], batched.vectors[0]) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-        }
-        const direct = try grouped.embedRasters(a, loaded.session, loaded.getTokenizer(), &pages, .{ .prepare_ahead = false }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-        defer freeDirectDenseVectors(a, direct.vectors);
-        for (direct.vectors) |vector| for (vector, batched.vectors[0]) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-        const encoded = try grouped.embedImages(a, loaded.session, loaded.getTokenizer(), pngs[0..2], .{ .prepare_ahead = false }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null), null);
-        defer freeDirectDenseVectors(a, encoded.vectors);
-        for (encoded.vectors, batched.vectors[0..2]) |vector, original| for (vector, original) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-    }
     if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_STAGE_FOLLOWUP")) {
         const pages: [4]readers_api.RasterImage = @splat(rasters[0]);
         const brokered = (try node.tryEmbedImagesViaBroker(a, std.testing.io, loaded, &.{}, &pages, node.extractionExecutionControl(null), .RETRIEVAL_DOCUMENT, null)) orelse return error.ExpectedImageBroker;
@@ -51936,14 +51826,13 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
             freeDirectDenseVectors(a, mixed.vectors);
             a.free(mixed.input_tokens);
         }
-        try std.testing.expectEqual(@as(usize, 0), timings.vision_plan_fallbacks);
-        try std.testing.expect(timings.prepared_vision_attempts > 0 and timings.stage_yields >= 3 and timings.stage_acquisitions >= 2);
+        try std.testing.expect(timings.stage_yields >= 3 and timings.stage_acquisitions >= 2);
         for (mixed.vectors, errors) |vector, failure| {
             try std.testing.expectEqual(@as(?anyerror, null), failure);
             const expected = parsed.value.object.get("cases").?.array.items[4].object.get("embedding").?.array.items;
             for (vector, expected) |actual, value| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value.float)), actual, 1e-3);
         }
-        std.debug.print("embeddinggemma2 stage_followup broker_parity=true mixed_parity=true stage_yields={d} stage_acquisitions={d} prepared_attempts={d} fallbacks={d} retire_ns={d} rebind_ns={d} copy_ns={d} copy_bytes={d}\n", .{ timings.stage_yields, timings.stage_acquisitions, timings.prepared_vision_attempts, timings.vision_plan_fallbacks, timings.stage_retire_ns, timings.stage_rebind_ns, timings.stage_copy_ns, timings.stage_copy_bytes });
+        std.debug.print("embeddinggemma2 stage_followup broker_parity=true mixed_parity=true stage_yields={d} stage_acquisitions={d} retire_ns={d} rebind_ns={d} copy_ns={d} copy_bytes={d}\n", .{ timings.stage_yields, timings.stage_acquisitions, timings.stage_retire_ns, timings.stage_rebind_ns, timings.stage_copy_ns, timings.stage_copy_bytes });
         // Alternate aspect ratios in one mixed wave. The prepared order may
         // change, while each public vector must keep its original group slot.
         const tall_bytes = try a.alloc(u8, 48 * 96 * 4);
@@ -52716,10 +52605,6 @@ test "embeddinggemma2 pretrained video matches official F32 oracle" {
             const serving_samples = policy.frameSamplesForTesting(true);
             try std.testing.expect(serving_samples[0] >= 2);
             std.debug.print("embeddinggemma2 video_serving_calibration singleton_samples={d} pair_samples={d} prepared=true\n", .{ serving_samples[0], serving_samples[1] });
-            const Env = struct {
-                extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-                extern "c" fn unsetenv([*:0]const u8) c_int;
-            };
             {
                 // Exercise a full eight-frame tower independent of decode queue
                 // arrival. A repeated frame must match singleton projection.
@@ -52783,78 +52668,6 @@ test "embeddinggemma2 pretrained video matches official F32 oracle" {
                 };
                 for (&costs) |*samples| std.mem.sort(u64, samples, {}, std.sort.asc(u64));
                 std.debug.print("embeddinggemma2 video_exact_ceiling frames=6 four_ns={d} six_ns={d} four_per_frame_ns={d} six_per_frame_ns={d} samples=7 parity=true\n", .{ costs[0][3], costs[1][3], costs[0][3] / 4, costs[1][3] / 6 });
-            }
-            const flag = "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN";
-            const saved = if (platform.env.getenv(flag)) |old| try a.dupeSentinel(u8, old, 0) else null;
-            defer if (saved) |old| a.free(old);
-            defer {
-                if (saved) |old| {
-                    _ = Env.setenv(flag, old, 1);
-                } else {
-                    _ = Env.unsetenv(flag);
-                }
-            }
-            const fallback_flag = "ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP";
-            const saved_fallback = if (platform.env.getenv(fallback_flag)) |old| try a.dupeSentinel(u8, old, 0) else null;
-            defer if (saved_fallback) |old| a.free(old);
-            {
-                defer {
-                    if (saved_fallback) |old| {
-                        _ = Env.setenv(fallback_flag, old, 1);
-                    } else {
-                        _ = Env.unsetenv(fallback_flag);
-                    }
-                }
-                try std.testing.expect(Env.setenv(flag, "0", 1) == 0);
-                try std.testing.expect(Env.setenv(fallback_flag, "1", 1) == 0);
-                const fallback = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = parts.items }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(fallback.vector);
-                for (fallback.vector, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 1e-3);
-                std.debug.print("embeddinggemma2 video_plan required_decline_legacy_retry_parity=true\n", .{});
-                // A denser sampling policy exercises more than one legacy
-                // cohort. Compare the same eight-picture input across routes.
-                const dense_parts = [_]grouped.Part{.{ .sampled_video = .{ .bytes = bytes.items[0], .sampling = .{ .timestamps = .{ .step_ns = 125_000_000, .max_frames = 8 } } } }};
-                const dense_fallback = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &dense_parts }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(dense_fallback.vector);
-                try std.testing.expect(dense_fallback.input_tokens > 3 * 100);
-                try std.testing.expect(Env.setenv(fallback_flag, "0", 1) == 0);
-                const dense_prepared = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &dense_parts }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(dense_prepared.vector);
-                try std.testing.expectEqual(dense_fallback.input_tokens, dense_prepared.input_tokens);
-                for (dense_prepared.vector, dense_fallback.vector) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 1e-3);
-                std.debug.print("embeddinggemma2 video_plan dense_sampling_tokens={d} bounded_legacy_retry_parity=true\n", .{dense_prepared.input_tokens});
-            }
-            var samples: [2][7]u64 = undefined;
-            var stage_samples: [2][7]grouped.MediaTimings = undefined;
-            var stage_totals = grouped.MediaTimings{};
-            for (0..9) |iteration| for (0..2) |phase| {
-                const route = phase ^ (iteration & 1);
-                try std.testing.expect(Env.setenv(flag, if (route == 0) "1" else "0", 1) == 0);
-                var timing = grouped.MediaTimings{};
-                const started = platform.time.monotonicNs();
-                const measured = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = parts.items }, .{ .timings = &timing }, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-                defer a.free(measured.vector);
-                const elapsed = platform.time.monotonicNs() -| started;
-                for (measured.vector, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 1e-3);
-                if (iteration >= 2) {
-                    samples[route][iteration - 2] = elapsed;
-                    stage_samples[route][iteration - 2] = timing;
-                }
-                if (route == 1) stage_totals = timing;
-            };
-            for (&samples) |*values| std.mem.sort(u64, values, {}, std.sort.asc(u64));
-            std.debug.print("embeddinggemma2 video_plan reference_ns={d} optimized_ns={d} samples=7 parity=true retire_ns={d} rebind_ns={d} copy_ns={d} copy_bytes={d}\n", .{ samples[0][3], samples[1][3], stage_totals.stage_retire_ns, stage_totals.stage_rebind_ns, stage_totals.stage_copy_ns, stage_totals.stage_copy_bytes });
-            for (0..2) |route| {
-                inline for (.{ "inspection_ns", "media_prepare_ns", "pack_ns", "encoder_ns", "pool_readback_ns" }) |field| {
-                    var values: [7]u64 = undefined;
-                    for (stage_samples[route], &values) |timing, *value| value.* = @field(timing, field);
-                    std.mem.sort(u64, &values, {}, std.sort.asc(u64));
-                    std.debug.print("embeddinggemma2 video_stage route={d} stage={s} median_ns={d} samples=7\n", .{ route, field, values[3] });
-                }
-            }
-            if ((try session_factory.videoPreparationContext(loaded.session, false)).coefficients) |coefficients| {
-                const stats = coefficients.statistics();
-                std.debug.print("embeddinggemma2 video_coefficient_cache hits={d} inserts={d} bytes={d} entries={d}\n", .{ stats.hits, stats.inserts, stats.bytes, stats.entries });
             }
         }
 

@@ -25,7 +25,6 @@ const model = inference.models.gliner_boundary;
 const processor = inference.pipelines.gliner_boundary_processor;
 const schema_mod = inference.pipelines.extraction_schema;
 const pipeline = inference.pipelines.gliner_boundary_pipeline;
-const engine = inference.architectures.gliner_boundary_engine;
 const native = inference.native_compute.native;
 const Allocator = std.mem.Allocator;
 const on_cuda = build_options.enable_cuda;
@@ -132,21 +131,14 @@ fn extractTexts(a: Allocator, cb: *const inference.ops.ComputeBackend, config: *
     defer prepared.deinit();
     const tokens = if (capture_tokens) try a.dupe(i64, prepared.input_ids) else null;
     errdefer if (tokens) |ids| a.free(ids);
-    if (comptime on_cuda) {
-        var result = try inference.architectures.gliner_boundary_request_device.run(cb, a, config, &prepared, batch_schemas, .{
-            .pipeline = .{ .offset_unit = .unicode_codepoints, .control = control, .head_limits = .{ .max_batch = batch_size }, .task_limits = .{ .math = .{ .max_batch = batch_size } } },
-            .limits = .{ .encoder = .{ .max_batch = batch_size }, .head = .{ .max_batch = batch_size } },
-        });
-        errdefer result.deinit();
-        try control.check();
-        return .{ .output = result.outputs, .input_ids = tokens, .encoder_shape = .{ batch_size, prepared.input_ids.len / batch_size } };
-    }
-    var encoded = try engine.encodeNative(cb, a, config, &prepared, .{ .control = control });
-    defer encoded.deinit();
-    var output = try pipeline.runNative(cb, a, config, &prepared, batch_schemas, .{ .text_states = encoded.text_states, .query_states = encoded.query_states, .classification_states = encoded.classification_states, .text_lengths = encoded.text_lengths }, .{ .offset_unit = .unicode_codepoints, .control = control });
-    errdefer output.deinit();
+    // CPU and CUDA run the same planned boundary forward.
+    var result = try inference.architectures.gliner_boundary_request_device.run(cb, a, config, &prepared, batch_schemas, .{
+        .pipeline = .{ .offset_unit = .unicode_codepoints, .control = control, .head_limits = .{ .max_batch = batch_size }, .task_limits = .{ .math = .{ .max_batch = batch_size } } },
+        .limits = .{ .encoder = .{ .max_batch = batch_size }, .head = .{ .max_batch = batch_size } },
+    });
+    errdefer result.deinit();
     try control.check();
-    return .{ .output = output, .input_ids = tokens, .encoder_shape = .{ batch_size, prepared.input_ids.len / batch_size } };
+    return .{ .output = result.outputs, .input_ids = tokens, .encoder_shape = .{ batch_size, prepared.input_ids.len / batch_size } };
 }
 fn emit(a: Allocator, writer: *std.Io.Writer, value: anytype) !void {
     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});

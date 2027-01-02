@@ -462,8 +462,8 @@ const fastino_gliner25_base_v1_long_document_lengths = LengthContract{
 //  - Correctness: `pipelines/gliner_boundary_pipeline.zig`'s "... converted
 //    fp16 encoder base checkpoint all inference tasks native/metal" open the
 //    converted bundle through the SAME `session_factory.createNativeSession`/
-//    `createMetalSession` + `getManagedComputeBackend` + `encodeNative`/
-//    `runNative` (native) or `gliner_boundary_request_device.run` (Metal)
+//    `createMetalSession` + `getManagedComputeBackend` +
+//    `gliner_boundary_request_device.run` (native and Metal)
 //    path production requests use (not a raw-safetensors harness, and not
 //    `gliner25-bundle-check`'s informal diagnostic), and assert all ten
 //    canonical fixtures with the same `expectSample` comparator the fp32

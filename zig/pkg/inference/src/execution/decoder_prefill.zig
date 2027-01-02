@@ -114,28 +114,6 @@ pub fn idleChunkCeilingForPrompt(
     return @min(ceiling, metal_deep_prompt_rows);
 }
 
-/// Whether a model's greedy steps screen its Q6_K head through a Q4_0 copy
-/// by default on Metal (`MetalPolicy.greedy_head_screen`): a dense
-/// per-layer-embedding, KV-shared decoder whose head has at least
-/// `metal_screened_head_elements` weights. E4B's (262,144 x 2,560) costs
-/// 0.59 ms a token exhaustively (served, 190 tokens, 11.16 against 11.75 ms,
-/// llama.cpp 11.62) for the 330 MB copy. E2B's (x 1,536) does not: there the
-/// copy is 202 MB of a 886 MB process and the exhaustive head costs 0.11 ms a
-/// token (6.67 against 6.78 ms, llama.cpp 7.12), with the same tokens.
-pub fn metalGreedyHeadScreenByDefault(config: gpt_arch.Config) bool {
-    const head = @as(u64, config.vocab_size) * config.hidden_size;
-    return metalPleSharedKvDecoder(config) and head >= metal_screened_head_elements;
-}
-
-pub const metal_screened_head_elements: u64 = 1 << 29;
-
-/// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
-/// the prompts that take the 512-row chunks, where the copy would put the
-/// context-limit peak 20% over llama.cpp's instead of 7%.
-pub fn metalPromptHoldsGreedyHeadScreen(prompt_tokens: usize) bool {
-    return prompt_tokens >= metal_deep_prompt_tokens;
-}
-
 /// Gemma 4's dense decoders with per-layer embeddings and KV-shared tail
 /// layers (E2B, E4B): a prompt chunk carries per-layer inputs beside the
 /// FFN activations, and at depth the KV planes are most of the process.
@@ -3223,7 +3201,7 @@ test "prefill compact Native vocabulary rows match full head at unequal actual q
     try @import("../ops/media_residency_test.zig").onNative(CompiledPrefillFixture.populate, checkBatchLastHeadRows);
 }
 
-test "the greedy head's Q4_0 screen is E4B's default and long prompts go without it" {
+test "long prompts take the deep chunks" {
     var e4b = gpt_arch.Config{
         .family = .gemma,
         .num_attention_heads = 8,
@@ -3234,15 +3212,10 @@ test "the greedy head's Q4_0 screen is E4B's default and long prompts go without
         .ple_hidden_size = 2560,
         .vocab_size = 262144,
     };
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(e4b));
     e4b.hidden_size = 2560;
     e4b.num_hidden_layers = 42;
     e4b.intermediate_size = 10240;
     e4b.num_kv_shared_layers = 18;
-    try std.testing.expect(metalGreedyHeadScreenByDefault(e4b));
-    var assistant = e4b;
-    assistant.gemma4_mtp_assistant = true;
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(assistant));
     const e2b = gpt_arch.Config{
         .family = .gemma,
         .hidden_size = 1536,
@@ -3258,23 +3231,7 @@ test "the greedy head's Q4_0 screen is E4B's default and long prompts go without
         .ple_hidden_size = 256,
         .vocab_size = 262144,
     };
-    // E2B scores its head exhaustively: the copy costs more memory than
-    // the 0.11 ms a token it saves.
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b));
-    // A wide head screens only on a per-layer-embedding, KV-shared decoder.
-    var wide = e2b;
-    wide.hidden_size = 2816;
-    try std.testing.expect(metalGreedyHeadScreenByDefault(wide));
-    wide.num_kv_shared_layers = 0;
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(wide));
-    wide.num_kv_shared_layers = 20;
-    wide.ple_hidden_size = 0;
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(wide));
     try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e2b, 2048, metal_deep_prompt_tokens));
-    // The hold starts where the 512-row chunks do.
-    try std.testing.expect(!metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens - 1));
-    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens));
-    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(130901));
     try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens));
     try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens - 1));
 }

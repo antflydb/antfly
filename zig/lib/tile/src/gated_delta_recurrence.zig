@@ -28,6 +28,7 @@
 //! | entry | schedule |
 //! |-------|----------|
 //! | `antfly_lightonocr3_recurrent_parallel` | fused step over a table of rows; 16 SIMD groups own eight value columns each, four keys per lane, then RMS and SiLU gate |
+//! | `antfly_lightonocr3_recurrent_parallel_from` | the same step reading each row's state from a separate source buffer (a planned step's other slot) |
 //! | `antfly_qwen35_fused_decode` | fused single-token step; one thread per value column walks the 128 keys serially |
 //! | `antfly_gdn_causal_conv_vec4_f32` | four-tap causal depthwise conv plus SiLU, four channels per thread |
 //! | `antfly_gdn_causal_conv_f32` | the same conv, one channel per thread, through `antfly_causal_depthwise` |
@@ -39,7 +40,7 @@
 //! The entry names are a device ABI and keep their historical prefixes.
 //! Each entry's `native-program:indent` line sets the indentation of its
 //! string literals in the generated host source.
-//! `CoreRow`, `CoreParams`, `antfly_qwen35_params`,
+//! `CoreRow`, `CoreStateSource`, `CoreParams`, `antfly_qwen35_params`,
 //! `antfly_gdn_fused_prepare`, `antfly_causal_depthwise` and
 //! `antfly_qwen35_recurrent_columns_body` are defined earlier in the same
 //! translation unit.
@@ -48,12 +49,13 @@
 pub const metal_source =
     \\// native-program:entry antfly_lightonocr3_recurrent_parallel
     \\// native-program:indent 8
-    \\kernel void antfly_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buffer(0)]],
-    \\                                                   uint2 group [[threadgroup_position_in_grid]],
-    \\                                                   uint d [[thread_index_in_threadgroup]],
-    \\                                                   ushort lane [[thread_index_in_simdgroup]],
-    \\                                                   ushort simd [[simdgroup_index_in_threadgroup]]) {
-    \\    constant CoreRow &r = rows[group.y];
+    \\// One row's step. The state is read from `state_in` and written to the
+    \\// row's state buffer; the in-place entry passes that buffer for both. Each
+    \\// lane reads every element it writes before writing it, so the two
+    \\// entries compute the same values.
+    \\__attribute__((always_inline)) inline void antfly_lightonocr3_recurrent_row(constant CoreRow &r, device const float *state_in, uint2 group,
+    \\        uint d, ushort lane, ushort simd, threadgroup float *q, threadgroup float *k, threadgroup float *values,
+    \\        threadgroup float *reduction, threadgroup float *scales) {
     \\    constant CoreParams &p = r.params;
     \\    uint h = group.x;
     \\    device const float *mixed = r.buffers[0];
@@ -72,7 +74,6 @@ pub const metal_source =
     \\    device const float *norm = r.buffers[13];
     \\    device float *output = r.buffers[14];
     \\
-    \\    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];
     \\    const uint TM = 8, SG = 128 / TM;
     \\    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales,core!=nullptr);
     \\    uint col = simd * TM;
@@ -86,7 +87,7 @@ pub const metal_source =
     \\#pragma unroll
     \\        for (uint t = 0; t < TM / 4; t++) {
     \\            float4 v = p.initialized
-    \\                           ? *((device const float4 *)(state + h * 128 * 128 + key * 128 + col + t * 4))
+    \\                           ? *((device const float4 *)(state_in + h * 128 * 128 + key * 128 + col + t * 4))
     \\                           : float4(0);
     \\            previous[i][t] = v * scales[2];
     \\            memories[t] += previous[i][t] * k[key];
@@ -138,6 +139,15 @@ pub const metal_source =
     \\                outputs[t] * scales[0] * n * (gate / (1.0f + exp(-gate)));
     \\        }
     \\    }
+    \\}
+    \\kernel void antfly_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buffer(0)]],
+    \\                                                   uint2 group [[threadgroup_position_in_grid]],
+    \\                                                   uint d [[thread_index_in_threadgroup]],
+    \\                                                   ushort lane [[thread_index_in_simdgroup]],
+    \\                                                   ushort simd [[simdgroup_index_in_threadgroup]]) {
+    \\    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];
+    \\    constant CoreRow &r = rows[group.y];
+    \\    antfly_lightonocr3_recurrent_row(r, r.buffers[8], group, d, lane, simd, q, k, values, reduction, scales);
     \\}
     \\// native-program:entry antfly_qwen35_fused_decode
     \\// native-program:indent 11
@@ -299,12 +309,25 @@ pub const metal_source =
     \\        state[base+96u*128u+c] = values[c].w;
     \\    }
     \\}
+    \\// native-program:entry antfly_lightonocr3_recurrent_parallel_from
+    \\// native-program:indent 8
+    \\// The same step reading each row's state from `sources` (a planned step's
+    \\// other slot), so the slot it writes needs no copy of it first.
+    \\kernel void antfly_lightonocr3_recurrent_parallel_from(constant CoreRow *rows [[buffer(0)]],
+    \\                                                        constant CoreStateSource *sources [[buffer(1)]],
+    \\                                                        uint2 group [[threadgroup_position_in_grid]],
+    \\                                                        uint d [[thread_index_in_threadgroup]],
+    \\                                                        ushort lane [[thread_index_in_simdgroup]],
+    \\                                                        ushort simd [[simdgroup_index_in_threadgroup]]) {
+    \\    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];
+    \\    antfly_lightonocr3_recurrent_row(rows[group.y], sources[group.y].state, group, d, lane, simd, q, k, values, reduction, scales);
+    \\}
     \\
 ;
 
 const std = @import("std");
 
-test "gated delta recurrence Metal source carries its eight schedules in order" {
+test "gated delta recurrence Metal source carries its nine schedules in order" {
     const entries = [_][]const u8{
         "antfly_lightonocr3_recurrent_parallel",
         "antfly_qwen35_fused_decode",
@@ -314,6 +337,7 @@ test "gated delta recurrence Metal source carries its eight schedules in order" 
         "antfly_qwen35_recurrent_columns4",
         "antfly_qwen35_recurrent",
         "antfly_gated_delta_f32_strict_columns4",
+        "antfly_lightonocr3_recurrent_parallel_from",
     };
     var cursor: usize = 0;
     inline for (entries) |name| {

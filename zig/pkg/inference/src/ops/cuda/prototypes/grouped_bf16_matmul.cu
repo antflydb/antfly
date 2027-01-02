@@ -93,7 +93,8 @@ __device__ __forceinline__ void antfly_qmm_bf16_tile(const float *input, const _
         __syncwarp();
     }
 }
-__device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const float *input, const __nv_bfloat16 *weight, float *output, unsigned in_dim, unsigned out_dim,
+template <bool Bf16In>
+__device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const void *input_v, const __nv_bfloat16 *weight, float *output, unsigned in_dim, unsigned out_dim,
         unsigned first_o, unsigned rows, const unsigned *routes, unsigned start, unsigned routes_per_input) {
     using namespace nvcuda;
     constexpr unsigned BK = 64, LDW = BK + 8, LDX = BK + 8, T = 256;
@@ -110,6 +111,7 @@ __device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const float *input, 
     // Weights: 128 columns x 64 k = 1024 uint4, 4 a thread; inputs: 128 rows x 16 float4, 8 a thread.
     uint4 wreg[4];
     float4 xreg[8];
+    uint2 xbreg[8];
     unsigned in_rows[8];
     #pragma unroll
     for (unsigned s = 0; s < 8u; ++s) {
@@ -127,7 +129,13 @@ __device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const float *input, 
         #pragma unroll
         for (unsigned s = 0; s < 8u; ++s) {
             const unsigned idx = tid + s * T, k4 = (idx & 15u) * 4u;
-            xreg[s] = in_rows[s] != ~0u ? *reinterpret_cast<const float4 *>(input + (unsigned long long)in_rows[s] * in_dim + k0 + k4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            if (Bf16In) {
+                const __nv_bfloat16 *input = reinterpret_cast<const __nv_bfloat16 *>(input_v);
+                xbreg[s] = in_rows[s] != ~0u ? *reinterpret_cast<const uint2 *>(input + (unsigned long long)in_rows[s] * in_dim + k0 + k4) : make_uint2(0u, 0u);
+            } else {
+                const float *input = reinterpret_cast<const float *>(input_v);
+                xreg[s] = in_rows[s] != ~0u ? *reinterpret_cast<const float4 *>(input + (unsigned long long)in_rows[s] * in_dim + k0 + k4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
         }
     };
     auto store = [&]() {
@@ -140,9 +148,13 @@ __device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const float *input, 
         #pragma unroll
         for (unsigned s = 0; s < 8u; ++s) {
             const unsigned idx = tid + s * T, r = idx >> 4, k4 = (idx & 15u) * 4u;
-            __nv_bfloat162 lo = __floats2bfloat162_rn(xreg[s].x, xreg[s].y), hi = __floats2bfloat162_rn(xreg[s].z, xreg[s].w);
-            __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(xt + r * LDX + k4);
-            dst[0] = lo; dst[1] = hi;
+            if (Bf16In) {
+                *reinterpret_cast<uint2 *>(xt + r * LDX + k4) = xbreg[s];
+            } else {
+                __nv_bfloat162 lo = __floats2bfloat162_rn(xreg[s].x, xreg[s].y), hi = __floats2bfloat162_rn(xreg[s].z, xreg[s].w);
+                __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(xt + r * LDX + k4);
+                dst[0] = lo; dst[1] = hi;
+            }
         }
     };
     load(0);
@@ -177,6 +189,117 @@ __device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const float *input, 
         for (unsigned e = lane; e < 512u; e += 32u) {
             const unsigned r = wm * 64u + i * 16u + (e >> 5), c = wn + (e & 31u);
             if (r < rows && first_o + c < out_dim) output[(unsigned long long)routes[start + r] * out_dim + first_o + c] = ct[e];
+        }
+        __syncwarp();
+    }
+}
+__device__ __forceinline__ float antfly_ex2_approx_ftz_f32(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float antfly_rcp_approx_ftz_f32(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float antfly_gelu_tanh_contracted_f32(float x) {
+    const float half = __fmul_rn(x, 0.5f);
+    const float cubic = __fmul_rn(x, __fmul_rn(x, __int_as_float(0x3D372713)));
+    const float u = __fmul_rn(__fmaf_rn(x, cubic, x), __int_as_float(0x3F4C422A));
+    const float a = fabsf(u);
+    const float r = antfly_rcp_approx_ftz_f32(__fadd_rn(antfly_ex2_approx_ftz_f32(__fmul_rn(a, __int_as_float(0x4038AA3B))), 1.0f));
+    const float wide = copysignf(a >= __int_as_float(0x41102CB4) ? 1.0f : __fmaf_rn(r, -2.0f, 1.0f), u);
+    const float u2 = __fmul_rn(u, u);
+    float p = __fmaf_rn(__int_as_float(0x3C80F082), u2, __int_as_float(0xBD563CAE));
+    p = __fmaf_rn(p, u2, __int_as_float(0x3E085941));
+    p = __fmaf_rn(p, u2, __int_as_float(0xBEAAA9ED));
+    p = __fmaf_rn(p, u2, 0.0f);
+    const float narrow = __fmaf_rn(p, u, u);
+    return __fmul_rn(half, __fadd_rn(a >= __int_as_float(0x3F19999A) ? wide : narrow, 1.0f));
+}
+__device__ __forceinline__ float antfly_route_activation_contracted(float g, unsigned kind) {
+    if (kind == 2u) return g / (1.0f + __expf(-g));
+    return antfly_gelu_tanh_contracted_f32(g);
+}
+__device__ __forceinline__ void antfly_qmm_bf16_tile_paired_gated(const float *input, const __nv_bfloat16 *gate_w, const __nv_bfloat16 *up_w, __nv_bfloat16 *output, unsigned in_dim, unsigned inter,
+        unsigned first_o, unsigned rows, const unsigned *routes, unsigned start, unsigned routes_per_input, unsigned activation) {
+    using namespace nvcuda;
+    constexpr unsigned BK = 64, LDW = BK + 8, LDX = BK + 8, T = 256;
+    __shared__ __align__(128) unsigned char smem[128 * LDW * 2 + 128 * LDX * 2];
+    __nv_bfloat16 *wt = reinterpret_cast<__nv_bfloat16 *>(smem);
+    __nv_bfloat16 *xt = wt + 128 * LDW;
+    const unsigned tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    const unsigned wm = warp >> 2, wn = (warp & 3u) * 16u;
+    const unsigned my_rows = rows > wm * 64u ? min(64u, rows - wm * 64u) : 0u;
+    const unsigned row_frags = (my_rows + 15u) >> 4;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    // Weights: 64 gate then 64 up rows x 64 k = 1024 uint4, 4 a thread; inputs: 128 rows x 16 float4, 8 a thread.
+    uint4 wreg[4];
+    float4 xreg[8];
+    unsigned in_rows[8];
+    #pragma unroll
+    for (unsigned s = 0; s < 8u; ++s) {
+        const unsigned idx = tid + s * T, r = idx >> 4;
+        in_rows[s] = ~0u;
+        if (r < rows) { const unsigned route = routes[start + r]; in_rows[s] = routes_per_input != 0u ? route / routes_per_input : route; }
+    }
+    auto load = [&](unsigned k0) {
+        #pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) {
+            const unsigned idx = tid + s * T, col = idx >> 3, part = idx & 7u;
+            const __nv_bfloat16 *w = col < 64u ? gate_w : up_w;
+            const unsigned gcol = min(first_o + (col & 63u), inter - 1u);
+            wreg[s] = *reinterpret_cast<const uint4 *>(w + (unsigned long long)gcol * in_dim + k0 + part * 8u);
+        }
+        #pragma unroll
+        for (unsigned s = 0; s < 8u; ++s) {
+            const unsigned idx = tid + s * T, k4 = (idx & 15u) * 4u;
+            xreg[s] = in_rows[s] != ~0u ? *reinterpret_cast<const float4 *>(input + (unsigned long long)in_rows[s] * in_dim + k0 + k4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store = [&]() {
+        #pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) {
+            const unsigned idx = tid + s * T, col = idx >> 3, part = idx & 7u;
+            const bool live = first_o + (col & 63u) < inter;
+            *reinterpret_cast<uint4 *>(wt + col * LDW + part * 8u) = live ? wreg[s] : make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (unsigned s = 0; s < 8u; ++s) {
+            const unsigned idx = tid + s * T, r = idx >> 4, k4 = (idx & 15u) * 4u;
+            __nv_bfloat162 lo = __floats2bfloat162_rn(xreg[s].x, xreg[s].y), hi = __floats2bfloat162_rn(xreg[s].z, xreg[s].w);
+            __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(xt + r * LDX + k4);
+            dst[0] = lo; dst[1] = hi;
+        }
+    };
+    load(0);
+    #pragma unroll
+    for (unsigned k0 = 0; k0 < in_dim; k0 += BK) {
+        store();
+        __syncthreads();
+        if (k0 + BK < in_dim) load(k0 + BK);
+        #pragma unroll
+        for (unsigned kk = 0; kk < BK; kk += 16u) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], wt + (j * 64u + wn) * LDW + kk, LDW);
+            #pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) {
+                if (i >= row_frags) break;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
+                wmma::load_matrix_sync(a, xt + (wm * 64u + i * 16u) * LDX + kk, LDX);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a, b[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    float *ct = reinterpret_cast<float *>(smem) + warp * (16 * 32);
+    #pragma unroll
+    for (unsigned i = 0; i < row_frags; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::store_matrix_sync(ct + j * 16, acc[i][j], 32, wmma::mem_row_major);
+        __syncwarp();
+        #pragma unroll
+        for (unsigned e = lane; e < 256u; e += 32u) {
+            const unsigned r = wm * 64u + i * 16u + (e >> 4), c = e & 15u;
+            const float g = ct[(e >> 4) * 32u + c], u = ct[(e >> 4) * 32u + 16u + c];
+            if (r < rows && first_o + wn + c < inter) output[(unsigned long long)routes[start + r] * inter + first_o + wn + c] = __float2bfloat16_rn(__fmul_rn(antfly_route_activation_contracted(g, activation), u));
         }
         __syncwarp();
     }
@@ -419,5 +542,30 @@ extern "C" __global__ void antfly_bf16_grouped_mm_paired(const float *input, con
     unsigned rows = tile.z;
     if (y + 1u < n) { const uint4 next = tiles[y + 1u]; if (next.x == tile.x && next.y == tile.y + tile.z && tile.z == 64u) rows += next.z; }
     const __nv_bfloat16 *expert_weight = weight + ((unsigned long long)tile.x * source_out_dim + row_offset) * in_dim;
-    antfly_qmm_bf16_tile_paired(input, expert_weight, output, in_dim, out_dim, blockIdx.x * 128u, rows, routes, tile.y, routes_per_input);
+    antfly_qmm_bf16_tile_paired<false>(input, expert_weight, output, in_dim, out_dim, blockIdx.x * 128u, rows, routes, tile.y, routes_per_input);
+}
+extern "C" __global__ void antfly_bf16_grouped_gated_mm_paired(const float *input, const __nv_bfloat16 *weight, __nv_bfloat16 *output, const unsigned *routes, const uint4 *tiles, const unsigned *tile_count, unsigned in_dim, unsigned inter, unsigned activation, unsigned routes_per_input) {
+    const unsigned n = tile_count[0], y = blockIdx.y;
+    if (y >= n || blockIdx.x * 64u >= inter || in_dim % 64u != 0u) return;
+    const uint4 tile = tiles[y];
+    unsigned lo = 0u, hi = y;
+    while (lo < hi) { const unsigned mid = (lo + hi) >> 1; if (tiles[mid].x < tile.x) lo = mid + 1u; else hi = mid; }
+    if (((y - lo) & 1u) != 0u) return;
+    unsigned rows = tile.z;
+    if (y + 1u < n) { const uint4 next = tiles[y + 1u]; if (next.x == tile.x && next.y == tile.y + tile.z && tile.z == 64u) rows += next.z; }
+    const __nv_bfloat16 *gate = weight + (unsigned long long)tile.x * 2u * inter * in_dim;
+    antfly_qmm_bf16_tile_paired_gated(input, gate, gate + (unsigned long long)inter * in_dim, output, in_dim, inter, blockIdx.x * 64u, rows, routes, tile.y, routes_per_input, activation);
+}
+extern "C" __global__ void antfly_bf16_grouped_mm_paired_bf16_input(const __nv_bfloat16 *input, const __nv_bfloat16 *weight, float *output, const unsigned *routes, const uint4 *tiles, const unsigned *tile_count, unsigned in_dim, unsigned out_dim, unsigned source_out_dim, unsigned row_offset, unsigned routes_per_input) {
+    const unsigned n = tile_count[0], y = blockIdx.y;
+    if (y >= n || blockIdx.x * 128u >= out_dim || in_dim % 64u != 0u) return;
+    const uint4 tile = tiles[y];
+    // The expert's first tile (the list is in ascending expert order): odd tiles of an expert are their pair's second half.
+    unsigned lo = 0u, hi = y;
+    while (lo < hi) { const unsigned mid = (lo + hi) >> 1; if (tiles[mid].x < tile.x) lo = mid + 1u; else hi = mid; }
+    if (((y - lo) & 1u) != 0u) return;
+    unsigned rows = tile.z;
+    if (y + 1u < n) { const uint4 next = tiles[y + 1u]; if (next.x == tile.x && next.y == tile.y + tile.z && tile.z == 64u) rows += next.z; }
+    const __nv_bfloat16 *expert_weight = weight + ((unsigned long long)tile.x * source_out_dim + row_offset) * in_dim;
+    antfly_qmm_bf16_tile_paired<true>(input, expert_weight, output, in_dim, out_dim, blockIdx.x * 128u, rows, routes, tile.y, routes_per_input);
 }

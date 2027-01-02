@@ -83,6 +83,68 @@ pub const source_1 =
     \\    }
     \\}
     \\
+    \\// Two post-normed branches summed, the sum normed, added to the residual
+    \\// and scaled, optionally published as BF16 values: the separate chain's
+    \\// roundings (each branch (x * inverse) * weight; their sum; the impl's
+    \\// (x * inverse) fused with weight and residual, then the scale) with the
+    \\// same shared-tree denominators, so the chain's bits in one row pass.
+    \\// The sum is parked in dst for the third denominator.
+    \\extern "C" __global__ void antfly_rms_norm_branch_pair_residual_scale_f32(
+    \\    float* dst, const float* first, const float* first_weight, const float* second, const float* second_weight,
+    \\    const float* combined_weight, const float* residual, const float* scalar, unsigned int rows, unsigned int dim, float eps,
+    \\    unsigned int round_bf16) {
+    \\    const unsigned int row = blockIdx.x;
+    \\    if (row >= rows) return;
+    \\    const unsigned int tid = threadIdx.x;
+    \\    const unsigned int base = row * dim;
+    \\    __shared__ float partial[256];
+    \\    const float first_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return first[base + i]; });
+    \\    __syncthreads();
+    \\    const float second_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return second[base + i]; });
+    \\    __syncthreads();
+    \\    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+    \\        const unsigned int idx = base + i;
+    \\        dst[idx] = __fadd_rn(__fmul_rn(__fmul_rn(first[idx], first_scale), first_weight[i]),
+    \\                             __fmul_rn(__fmul_rn(second[idx], second_scale), second_weight[i]));
+    \\    }
+    \\    const float combined_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return dst[base + i]; });
+    \\    const float output_scale = scalar[0];
+    \\    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+    \\        const unsigned int idx = base + i;
+    \\        float value = __fmul_rn(__fmaf_rn(__fmul_rn(dst[idx], combined_scale), combined_weight[i], residual[idx]), output_scale);
+    \\        if (round_bf16 != 0u) value = __bfloat162float(__float2bfloat16_rn(value));
+    \\        dst[idx] = value;
+    \\    }
+    \\}
+    \\
+    \\// Three weighted norms of one row over its one shared-tree denominator,
+    \\// the third times a scale after its weight (flag 4), with the BF16
+    \\// roundings of the first (flag 1) and third (flag 2) written beside
+    \\// them for the projections that read them: each value the separate
+    \\// norm's (and scale's) rounding, each copy the staging cast's.
+    \\extern "C" __global__ void antfly_rms_norm_triple_projection_f32(
+    \\    float* first, unsigned short* first_bf16, float* second, float* third, unsigned short* third_bf16,
+    \\    const float* input, const float* first_weight, const float* second_weight, const float* third_weight,
+    \\    unsigned int rows, unsigned int dim, float eps, float third_scale, unsigned int flags) {
+    \\    const unsigned int row = blockIdx.x;
+    \\    if (row >= rows) return;
+    \\    const unsigned int base = row * dim;
+    \\    __shared__ float partial[256];
+    \\    const float scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return input[base + i]; });
+    \\    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) {
+    \\        const unsigned int idx = base + i;
+    \\        const float normalized = __fmul_rn(input[idx], scale);
+    \\        const float a = __fmul_rn(normalized, first_weight[i]);
+    \\        float c = __fmul_rn(normalized, third_weight[i]);
+    \\        if (flags & 4u) c = __fmul_rn(c, third_scale);
+    \\        first[idx] = a;
+    \\        second[idx] = __fmul_rn(normalized, second_weight[i]);
+    \\        third[idx] = c;
+    \\        if (flags & 1u) first_bf16[idx] = antfly_f32_to_bf16(a);
+    \\        if (flags & 2u) third_bf16[idx] = antfly_f32_to_bf16(c);
+    \\    }
+    \\}
+    \\
     \\extern "C" __global__ void antfly_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
     \\    const unsigned int row = blockIdx.x;
     \\    if (row >= rows) return;

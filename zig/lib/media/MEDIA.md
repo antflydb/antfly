@@ -457,8 +457,8 @@ limited by a 384-MiB activation envelope inside the existing audio reservation;
 large inputs retain synchronous single-layer execution. Matrix views detach to
 their command frame before rotation. Cancellation drains submitted work before
 layer inputs/weights leave scope, and external frame owners keep submission
-control. Diagnostics and `ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_AUDIO=1` retain
-the per-layer wait path for comparison.
+control. (Superseded: the audio encoder now runs as one planned forward; see
+docs/design/inference/plan-execution.md.)
 
 CUDA audio preparation derives its sample limit from the same model config for
 singleton and mixed cohorts. Header duration bounds include media wrappers;
@@ -697,7 +697,8 @@ Vision can encode a successor while its predecessor is submitted, using two
 one-layer groups within the existing two-layer scratch envelope. Images that
 admit only one layer and external frame owners keep synchronous execution.
 Cancellation drains or cancels both owned frame slots before freeing views.
-`ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_VISION=1` selects synchronous vision;
+(Superseded: the tower now runs as one planned forward; see
+docs/design/inference/plan-execution.md.)
 `ANTFLY_EMBEDDINGGEMMA2_DISABLE_STREAMED_FFN=1` selects the product-only FFN path,
 and `ANTFLY_EMBEDDINGGEMMA2_DISABLE_TILED_FFN=1` also disables that candidate.
 `ANTFLY_EMBEDDINGGEMMA2_DISABLE_COMPACT_CACHE=1` bypasses retained mask metadata.
@@ -751,9 +752,7 @@ qualified preparation policies and every phase remains subject to shared model
 and process admission.
 
 `ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION=1` selects CPU torchvision
-preparation for qualification. `ANTFLY_EMBEDDINGGEMMA2_QUALIFY_IMAGE_PREPARATION=1`
-adds a completed alternating CPU/device preparation comparison to the pretrained
-ordered-media oracle, with identical vision/backbone execution on both routes.
+preparation for qualification.
 
 A separate completed two-image comparison on the shared M4 Max host measured
 586.933 ms with CPU preparation versus 575.591 ms with Metal preparation (seven
@@ -800,12 +799,9 @@ The scheduler preserves one backend owner and does not preempt an active
 cohort. It guarantees FIFO handoff among ready participants, without a latency
 SLO or unlimited queued preparation memory.
 
-`ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN=1` selects the previous cohort and
-conservative workspace policy for comparison.
-`ANTFLY_EMBEDDINGGEMMA2_QUALIFY_VISION_PLAN=1` adds an alternating completed
-four-image comparison to the ordered-media checkpoint oracle. It checks vector
-parity, verifies no optimized plan fallback, exercises dedicated raster/image
-routes, and forces a workspace decline to qualify separately admitted fallback.
+The bespoke Metal vision workspace this section described is deleted: the
+tower runs as one planned forward, and its cohorts are bounded by
+`ops/vision_tower_budget.zig` (docs/design/inference/plan-execution.md).
 
 A completed ReleaseFast four-full-size-image comparison on the shared M4 Max
 host measured 1092.352 ms with the previous cohort/admission policy versus

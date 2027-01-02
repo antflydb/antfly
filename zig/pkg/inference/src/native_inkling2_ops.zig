@@ -156,6 +156,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 2;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--kv-format")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            kv_format = std.meta.stringToEnum(@import("runtime/kv/hybrid_paged.zig").PlaneFormat, args[i + 1]) orelse return error.InvalidArguments;
+            i += 2;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--adaptive")) {
             adaptive = true;
             i += 1;
@@ -389,7 +395,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // The first pass warms kernels and records plans; later passes are the
     // measured ones (`--repeat`).
     for (0..repeat + @intFromBool(repeat > 1)) |pass| {
-        var seq = try inkling2.Sequence.initAppend(cb, allocator, &model, capacity, 1, rows_cap);
+        var seq = try inkling2.Sequence.initAppendFormat(cb, allocator, &model, capacity, 1, rows_cap, kv_format);
         defer seq.deinit(cb);
         var timing: prompt_ops.Timing = .{};
         const started = now();
@@ -558,6 +564,11 @@ var logits_head = false;
 var attention_format: ?ops.DenseWeightFormat = null;
 var head_format: ?ops.DenseWeightFormat = null;
 
+/// `--kv-format <bf16|q4_head128>`: how the full-attention KV planes are
+/// stored (`inkling2.Sequence.initAppendFormat`; the serving session's
+/// `cache_dtype: "int4"` is `q4_head128`, Metal only).
+var kv_format: @import("runtime/kv/hybrid_paged.zig").PlaneFormat = .bf16;
+
 /// `--gguf <dir>`: the decoder's weights come from the GGUF in `<dir>`
 /// (`inkling2.Model.loadGguf`); `--model` still supplies the tokenizer and
 /// chat template. Text prompts without DSpark only.
@@ -686,7 +697,7 @@ fn batchedDecode(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, mo
         // One sequence alone.
         var single_s: f64 = 0;
         {
-            var seq = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, 1, @min(append_rows, capacity));
+            var seq = try inkling2.Sequence.initAppendFormat(cb, allocator, model, capacity, 1, @min(append_rows, capacity), kv_format);
             defer seq.deinit(cb);
             var last = try prefillIds(cb, allocator, model, &seq, ids, append_rows);
             const started = now();
@@ -705,7 +716,7 @@ fn batchedDecode(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, mo
         var pointers: [inkling2.max_batch_lanes]*inkling2.Sequence = undefined;
         var tokens: [inkling2.max_batch_lanes]u32 = undefined;
         for (0..lanes) |lane| {
-            seqs[lane] = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, lanes, @max(lanes, @min(append_rows, capacity)));
+            seqs[lane] = try inkling2.Sequence.initAppendFormat(cb, allocator, model, capacity, lanes, @max(lanes, @min(append_rows, capacity)), kv_format);
             opened += 1;
             pointers[lane] = &seqs[lane];
             tokens[lane] = try prefillIds(cb, allocator, model, &seqs[lane], ids, append_rows);

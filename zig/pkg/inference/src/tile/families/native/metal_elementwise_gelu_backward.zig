@@ -45,6 +45,18 @@ pub const source_1 =
         \\    float y = antfly_apply_activation_scalar(gate[gid], p.activation_kind);
         \\    output[gid] = y == 0.0f ? 0.0f : y * up[gid];
         \\}
+        \\// Clipped gated product: each operand, then the product, clipped as a
+        \\// separate clip pass would (max with the lower bound, then min with the
+        \\// upper; `flags` bits 0-5 mark gate, up and output lower/upper bounds).
+        \\kernel void antfly_apply_activation_multiply_bounded_1x(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device float *output [[buffer(2)]], constant float *bounds [[buffer(3)]], constant uint *meta [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+        \\    if (gid >= meta[0]) return; const uint flags = meta[1];
+        \\    float g = gate[gid]; if ((flags & 1u) != 0u) g = max(g, bounds[0]); if ((flags & 2u) != 0u) g = min(g, bounds[1]);
+        \\    float u = up[gid]; if ((flags & 4u) != 0u) u = max(u, bounds[2]); if ((flags & 8u) != 0u) u = min(u, bounds[3]);
+        \\    float y = antfly_apply_activation_scalar(g, meta[2]);
+        \\    float v = y == 0.0f ? 0.0f : y * u;
+        \\    if ((flags & 16u) != 0u) v = max(v, bounds[4]); if ((flags & 32u) != 0u) v = min(v, bounds[5]);
+        \\    output[gid] = v;
+        \\}
         \\kernel void antfly_apply_activation_multiply_ordered_f32(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_apply_activation_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
         \\    uint total = p.rows * p.dim; if (gid >= total) return;
         \\    float activated = antfly_apply_activation_scalar(gate[gid], p.activation_kind);

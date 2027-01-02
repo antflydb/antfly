@@ -193,7 +193,6 @@ test {
     if (!build_options.enable_wasm) {
         _ = @import("ops/cuda/embedded_module.zig");
         _ = @import("ops/cuda/pooled_key_mask.zig");
-        _ = @import("ops/cuda/audio_execution_plan.zig");
     }
     _ = @import("ops/kernel_geometry.zig");
     _ = @import("backends/onnx_projection_pack.zig");
@@ -205,6 +204,7 @@ test {
     _ = execution.decoder_checkpoint;
     _ = execution.prepared_invocation;
     _ = execution.decoder_pending_step;
+    _ = execution.whisper_rows;
     _ = execution.decoder_prefill;
     _ = @import("execution/cold_metadata.zig");
     _ = @import("execution/periodic_workspace.zig");

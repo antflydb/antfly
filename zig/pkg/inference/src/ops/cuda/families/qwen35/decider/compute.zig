@@ -55,8 +55,8 @@ pub const State = struct {
     stream_mapped_upload: bool = false,
     attention: @import("attention.zig").Module = .{},
     /// Unmasked flash attention for square segments (no N^2 workspace, no
-    /// cuDNN). `ANTFLY_DECIDER_CUDA_FLASH_ATTENTION=0` leaves them to the flash
-    /// graph and the dense tiles.
+    /// cuDNN). False (tests) leaves them to the flash graph and the dense
+    /// tiles.
     flash: @import("../../../unmasked_gqa_flash.zig").Module = .{},
     square_flash: bool = true,
     delta: @import("delta.zig").Module = .{},
@@ -111,8 +111,7 @@ pub fn sharedProjections(comptime count: usize, cb: *const ops.ComputeBackend, i
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.decider.cuda or self.strict_f32_weights or self.cublaslt == null or
         rows == 0 or rows > sharedRowLimit() or (rows < 256 and hidden != 5120 and !(self.decider.grouped_chunk16 and rows >= 128)) or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DISABLE_SHARED_PROJECTIONS")) return null;
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     const input = tensorFromCt(input_ct);
     try ensureF32(input);
     try ensureCount(input, rows * hidden);
@@ -145,10 +144,9 @@ pub fn sharedProjections(comptime count: usize, cb: *const ops.ComputeBackend, i
 /// (262,144). They were first qualified to 16,384; past it the Decider
 /// projected each weight from its own F32-to-F16 conversion, and staging
 /// the input once took 38,912 tokens from 8.06 to 7.08 s with the same
-/// probabilities. `ANTFLY_DECIDER_CUDA_SHARED_ROWS` lowers it.
+/// probabilities.
 pub fn sharedRowLimit() usize {
-    const raw = platform.env.getenvUsize("ANTFLY_DECIDER_CUDA_SHARED_ROWS") orelse return 262144;
-    return @min(raw, 262144);
+    return 262144;
 }
 
 /// `ComputeBackend.linearNoBiasQuad`: the four projections stage their
@@ -175,7 +173,6 @@ pub const max_ffn_rows: usize = 262144;
 
 pub fn deciderGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
     if (!self.decider.cuda or self.strict_f32_weights or self.cublaslt == null or
-        platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DISABLE_TILED_FFN") or
         request.activation != .silu or request.rows == 0 or request.rows > max_ffn_rows or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     const rows = request.rows;
@@ -208,9 +205,8 @@ pub fn deciderGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoB
         gated_projection.rowLimit(rows, hidden, intermediate, cuda_compute.cudaTempCacheBudgetBytes(self))
     else
         4096;
-    const limit = platform.env.getenvUsize("ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS") orelse default_tile;
-    if (limit == 0 or limit > 4096) return error.InvalidShape;
-    const tile = @min(rows, limit);
+    if (default_tile == 0 or default_tile > 4096) return error.InvalidShape;
+    const tile = @min(rows, default_tile);
     const columns = if (can_panel)
         gated_projection.panelWidth(tile, hidden, intermediate)
     else
@@ -317,7 +313,7 @@ fn deciderDenseLayout(heads: usize, kv_heads: usize, keys: usize, queries: usize
 fn squareSegmentFlashAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped, row: usize, key_start: usize, keys: usize) !bool {
     const flash = @import("../../../unmasked_gqa_flash.zig");
     const a = request.visibility;
-    if (!self.decider.square_flash or !platform.env.getenvBoolDefault("ANTFLY_DECIDER_CUDA_FLASH_ATTENTION", true) or
+    if (!self.decider.square_flash or
         !flash.supported(self.ctx.info.compute_major, self.ctx.info.driver_version, a.num_heads, request.num_kv_heads, a.head_dim)) return false;
     const q_stride = a.num_heads * 256 * 4;
     const kv_width = request.num_kv_heads * 256;
@@ -343,7 +339,7 @@ fn squareSegmentFlashAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: 
 }
 
 fn deciderDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped) !bool {
-    if (self.cublaslt == null or self.strict_f32_weights or platform.env.getenvBool("ANTFLY_DECIDER_CUDA_NO_DENSE_ATTENTION")) return false;
+    if (self.cublaslt == null or self.strict_f32_weights) return false;
     const a = request.visibility;
     const allow_group = gated_projection.supported(&self.ctx, &self.cublaslt.?) and a.num_heads / request.num_kv_heads <= 8;
     // The dense tiles cover a single contiguous bidirectional row. General
@@ -804,7 +800,7 @@ test "Decider CUDA packed dense GQA keeps segments separate under both workspace
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.decider.cuda = true;
-    if (compute.cublaslt == null or platform.env.getenvBool("ANTFLY_DECIDER_CUDA_NO_DENSE_ATTENTION")) return error.SkipZigTest;
+    if (compute.cublaslt == null) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const n = 2048;
     const count = 2 * n;
@@ -905,9 +901,7 @@ fn checkCompactAttention(compute: *CudaCompute, comptime keys: usize) !void {
         const before = compute.lighton.activation.calls;
         const output = (try deciderSegmentAttentionGrouped(compute, qc, kc, vc, &request)).?;
         defer cb.free(output);
-        if (keys >= 2051 and compute.cublaslt != null and gated_projection.supported(&compute.ctx, &compute.cublaslt.?) and
-            !platform.env.getenvBool("ANTFLY_DECIDER_CUDA_NO_DENSE_ATTENTION"))
-        {
+        if (keys >= 2051 and compute.cublaslt != null and gated_projection.supported(&compute.ctx, &compute.cublaslt.?)) {
             // Two complete tiles and a partial tail, followed by a short
             // segment that must retain the ordinary all-heads path.
             try std.testing.expectEqual(before + 3 * kv_heads, compute.lighton.activation.calls);

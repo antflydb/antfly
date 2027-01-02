@@ -1470,6 +1470,68 @@ extern "C" __global__ void antfly_rms_norm_f32_warp_rows(ANTFLY_CUDA_RMS_NORM_PA
     }
 }
 
+// Two post-normed branches summed, the sum normed, added to the residual
+// and scaled, optionally published as BF16 values: the separate chain's
+// roundings (each branch (x * inverse) * weight; their sum; the impl's
+// (x * inverse) fused with weight and residual, then the scale) with the
+// same shared-tree denominators, so the chain's bits in one row pass.
+// The sum is parked in dst for the third denominator.
+extern "C" __global__ void antfly_rms_norm_branch_pair_residual_scale_f32(
+    float* dst, const float* first, const float* first_weight, const float* second, const float* second_weight,
+    const float* combined_weight, const float* residual, const float* scalar, unsigned int rows, unsigned int dim, float eps,
+    unsigned int round_bf16) {
+    const unsigned int row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int base = row * dim;
+    __shared__ float partial[256];
+    const float first_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return first[base + i]; });
+    __syncthreads();
+    const float second_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return second[base + i]; });
+    __syncthreads();
+    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+        const unsigned int idx = base + i;
+        dst[idx] = __fadd_rn(__fmul_rn(__fmul_rn(first[idx], first_scale), first_weight[i]),
+                             __fmul_rn(__fmul_rn(second[idx], second_scale), second_weight[i]));
+    }
+    const float combined_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return dst[base + i]; });
+    const float output_scale = scalar[0];
+    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+        const unsigned int idx = base + i;
+        float value = __fmul_rn(__fmaf_rn(__fmul_rn(dst[idx], combined_scale), combined_weight[i], residual[idx]), output_scale);
+        if (round_bf16 != 0u) value = __bfloat162float(__float2bfloat16_rn(value));
+        dst[idx] = value;
+    }
+}
+
+// Three weighted norms of one row over its one shared-tree denominator,
+// the third times a scale after its weight (flag 4), with the BF16
+// roundings of the first (flag 1) and third (flag 2) written beside
+// them for the projections that read them: each value the separate
+// norm's (and scale's) rounding, each copy the staging cast's.
+extern "C" __global__ void antfly_rms_norm_triple_projection_f32(
+    float* first, unsigned short* first_bf16, float* second, float* third, unsigned short* third_bf16,
+    const float* input, const float* first_weight, const float* second_weight, const float* third_weight,
+    unsigned int rows, unsigned int dim, float eps, float third_scale, unsigned int flags) {
+    const unsigned int row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned int base = row * dim;
+    __shared__ float partial[256];
+    const float scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return input[base + i]; });
+    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const unsigned int idx = base + i;
+        const float normalized = __fmul_rn(input[idx], scale);
+        const float a = __fmul_rn(normalized, first_weight[i]);
+        float c = __fmul_rn(normalized, third_weight[i]);
+        if (flags & 4u) c = __fmul_rn(c, third_scale);
+        first[idx] = a;
+        second[idx] = __fmul_rn(normalized, second_weight[i]);
+        third[idx] = c;
+        if (flags & 1u) first_bf16[idx] = antfly_f32_to_bf16(a);
+        if (flags & 2u) third_bf16[idx] = antfly_f32_to_bf16(c);
+    }
+}
+
 extern "C" __global__ void antfly_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
     const unsigned int row = blockIdx.x;
     if (row >= rows) return;
@@ -16437,6 +16499,42 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
     }
 }
 // tile-codegen:end normalization.direct.2 family
+// tile-codegen:begin normalization.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// The same row softmax over BF16 rows held as BF16 (the sampler's
+// conditioning rows), publishing each probability's BF16 rounding: every
+// lane reads the same values in the same order as the F32 entry over those
+// rows, so the results are that entry's probabilities rounded to BF16 as
+// the BF16 projection's operand packing rounds them, with half the bytes
+// read and a quarter of the bytes written.
+extern "C" __global__ void antfly_row_softmax_bf16_vec4_block1024_bf16(
+    unsigned short* output, const unsigned short* input, unsigned width
+) {
+    __shared__ float partials[32];
+    const size_t base = (size_t)blockIdx.x * width;
+    const uint2* row4 = reinterpret_cast<const uint2*>(input + base);
+    const unsigned short* row = input + base;
+    float maximum = -3.40282346638528859812e+38f;
+    for (unsigned offset = threadIdx.x; offset * 4 < width; offset += blockDim.x) {
+        const uint2 packed = row4[offset];
+        const float values[4] = {__uint_as_float(packed.x << 16), __uint_as_float(packed.x & 0xffff0000u), __uint_as_float(packed.y << 16), __uint_as_float(packed.y & 0xffff0000u)};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) maximum = antfly_training_softmax_accumulate<0>(maximum, values[j], 0.0f);
+    }
+    maximum = antfly_training_softmax_block_reduce<true>(maximum, partials);
+    float sum = 0.0f;
+    for (unsigned offset = threadIdx.x; offset * 4 < width; offset += blockDim.x) {
+        const uint2 packed = row4[offset];
+        const float values[4] = {__uint_as_float(packed.x << 16), __uint_as_float(packed.x & 0xffff0000u), __uint_as_float(packed.y << 16), __uint_as_float(packed.y & 0xffff0000u)};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) sum = antfly_training_softmax_accumulate<1>(sum, values[j], maximum);
+    }
+    sum = antfly_training_softmax_block_reduce<false>(sum, partials);
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        const float probability = __fdiv_rn(expf(__uint_as_float((unsigned)row[i] << 16) - maximum), sum);
+        output[base + i] = __bfloat16_as_ushort(__float2bfloat16_rn(probability));
+    }
+}
+// tile-codegen:end normalization.direct.3 family
 #include "../kernels/relative_attention_training.cuh"
 #include "../kernels/gliner25_attention_fp32.cuh"
 #include "../kernels/bf16_mirror_epilogues.cuh"
@@ -20315,6 +20413,300 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_long_f1
 #endif
 }
 // tile-codegen:end attention.tiles_f16.16 family
+// tile-codegen:begin attention.tiles_f16.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+#ifndef ANTFLY_TILE_VECTOR4
+#define ANTFLY_TILE_VECTOR4
+static __device__ __forceinline__ float4 antfly_tile_half4_to_float4(uint2 w) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&w.x)), b = __half22float2(*reinterpret_cast<const __half2 *>(&w.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+static __device__ __forceinline__ float4 antfly_tile_bfloat4_to_float4(uint2 w) {
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+#endif
+#ifndef ANTFLY_TILE_HALF4
+#define ANTFLY_TILE_HALF4
+static __device__ __forceinline__ uint2 antfly_tile_float4_to_half4(float4 x) {
+    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(x.z, x.w);
+    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+}
+static __device__ __forceinline__ uint2 antfly_tile_bfloat4_to_half4(uint2 w) {
+    const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(y.x, y.y);
+    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+}
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_long_f16kv_bf16out_d64_token_major(const float *__restrict__ q,
+    const half *__restrict__ k,
+    const half *__restrict__ v,
+    __nv_bfloat16 *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 128u;
+    if (start >= q_len) return;
+    __shared__ __align__(128) unsigned char antfly_attention_smem[36864];
+    const unsigned int c = (lane % 4u) * 2u;
+    unsigned int qa[2][4][4];
+    {
+        __half2 pair;
+        {
+        const unsigned int r0 = start + (sg * 2u + 0u) * 16u + lane / 4u, r1 = r0 + 8u;
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[0][3][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        }
+        {
+        const unsigned int r0 = start + (sg * 2u + 1u) * 16u + lane / 4u, r1 = r0 + 8u;
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * (p.scale * 1.44269504088896341f), x.y * (p.scale * 1.44269504088896341f)); qa[1][3][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        }
+    }
+    float o[2][8][4];
+    float m[2][2], l[2][2];
+    #pragma unroll
+    #pragma unroll
+    for (unsigned int w = 0u; w < 2u; ++w) {
+        m[w][0] = m[w][1] = (-INFINITY);
+        l[w][0] = l[w][1] = 0.0f;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) o[w][i][0] = o[w][i][1] = o[w][i][2] = o[w][i][3] = 0.0f;
+    }
+    {
+        const unsigned int key0 = 0u;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 128u, row = i / 8u, col = (i % 8u) * 8u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            const unsigned int sk = (unsigned int)__cvta_generic_to_shared((half *)(antfly_attention_smem + 0u) + row * 72u + col), sv = sk + 9216u, bytes = ok ? 16u : 0u;
+            const half *gk = ok ? k + (b * p.tk + key) * p.ld_k + g * 64u + col : k;
+            const half *gv = ok ? v + (b * p.tk + key) * p.ld_v + g * 64u + col : v;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sk), "l"(gk), "r"(bytes));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sv), "l"(gv), "r"(bytes));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 0;\n" ::);
+    }
+    __syncthreads();
+    unsigned int buf = 0u;
+    for (unsigned int key0 = 0u; key0 < k_len; key0 += 64u) {
+        const bool more = key0 + 64u < k_len;
+        if (more) {
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 128u, row = i / 8u, col = (i % 8u) * 8u, key = (key0 + 64u) + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            const unsigned int sk = (unsigned int)__cvta_generic_to_shared((half *)(antfly_attention_smem + (buf ^ 1u) * 18432u) + row * 72u + col), sv = sk + 9216u, bytes = ok ? 16u : 0u;
+            const half *gk = ok ? k + (b * p.tk + key) * p.ld_k + g * 64u + col : k;
+            const half *gv = ok ? v + (b * p.tk + key) * p.ld_v + g * 64u + col : v;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sk), "l"(gk), "r"(bytes));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sv), "l"(gv), "r"(bytes));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        }
+        const half *ks = (const half *)(antfly_attention_smem + buf * 18432u);
+        const half *vt = (const half *)(antfly_attention_smem + buf * 18432u + 9216u);
+        float sc[2][8][4];
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int w = 0u; w < 2u; ++w) sc[w][n][0] = sc[w][n][1] = sc[w][n][2] = sc[w][n][3] = 0.0f;
+            const half *kp = ks + (n * 8u + (lane & 7u)) * 72u + (lane >> 3u) * 8u;
+            #pragma unroll
+            for (unsigned int step = 0u; step + 1u < 4u; step += 2u) {
+                unsigned int b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((unsigned int)__cvta_generic_to_shared(kp + step * 16u)));
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[w][n][0]), "+f"(sc[w][n][1]), "+f"(sc[w][n][2]), "+f"(sc[w][n][3]) : "r"(qa[w][step][0]), "r"(qa[w][step][1]), "r"(qa[w][step][2]), "r"(qa[w][step][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[w][n][0]), "+f"(sc[w][n][1]), "+f"(sc[w][n][2]), "+f"(sc[w][n][3]) : "r"(qa[w][step + 1u][0]), "r"(qa[w][step + 1u][1]), "r"(qa[w][step + 1u][2]), "r"(qa[w][step + 1u][3]), "r"(b2), "r"(b3));
+                }
+            }
+        }
+        if (!more || mask) {
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                const unsigned int key = key0 + n * 8u + c;
+                const bool v0 = key < k_len && (!mask || mask[(b * p.tk + key)] != 0), v1 = (key + 1u) < k_len && (!mask || mask[(b * p.tk + (key + 1u))] != 0);
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    if (!v0) sc[w][n][0] = sc[w][n][2] = (-INFINITY);
+                    if (!v1) sc[w][n][1] = sc[w][n][3] = (-INFINITY);
+                }
+            }
+        }
+        unsigned int pa[2][4][4];
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int w = 0u; w < 2u; ++w) {
+            float m0 = m[w][0], m1 = m[w][1], l0 = l[w][0], l1 = l[w][1];
+            float next0 = m0, next1 = m1;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                next0 = fmaxf(next0, fmaxf(sc[w][n][0], sc[w][n][1]));
+                next1 = fmaxf(next1, fmaxf(sc[w][n][2], sc[w][n][3]));
+            }
+            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+            const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+            const float a0 = exp2f(m0 - base0), a1 = exp2f(m1 - base1);
+            m[w][0] = next0;
+            m[w][1] = next1;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                const float p0 = exp2f(sc[w][n][0] - base0), p1 = exp2f(sc[w][n][1] - base0);
+                const float p2 = exp2f(sc[w][n][2] - base1), p3 = exp2f(sc[w][n][3] - base1);
+                sum0 += p0 + p1;
+                sum1 += p2 + p3;
+                __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+                pa[w][n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+                pa[w][n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+            }
+            l[w][0] = l0 * a0 + sum0;
+            l[w][1] = l1 * a1 + sum1;
+            if (__any_sync(0xffffffffu, a0 != 1.0f || a1 != 1.0f)) {
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int i = 0u; i < 8u; ++i) {
+                o[w][i][0] *= a0; o[w][i][1] *= a0;
+                o[w][i][2] *= a1; o[w][i][3] *= a1;
+            }
+            }
+        }
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; n += 2u) {
+                unsigned int b0, b1, b2, b3;
+                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * 72u + n * 8u + (lane >> 4u) * 8u;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((unsigned int)__cvta_generic_to_shared(vp)));
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[w][n][0]), "+f"(o[w][n][1]), "+f"(o[w][n][2]), "+f"(o[w][n][3]) : "r"(pa[w][step][0]), "r"(pa[w][step][1]), "r"(pa[w][step][2]), "r"(pa[w][step][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[w][n + 1u][0]), "+f"(o[w][n + 1u][1]), "+f"(o[w][n + 1u][2]), "+f"(o[w][n + 1u][3]) : "r"(pa[w][step][0]), "r"(pa[w][step][1]), "r"(pa[w][step][2]), "r"(pa[w][step][3]), "r"(b2), "r"(b3));
+                }
+            }
+        }
+        if (more) {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+            buf ^= 1u;
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    #pragma unroll
+    for (unsigned int w = 0u; w < 2u; ++w) {
+        const unsigned int r0 = start + (sg * 2u + w) * 16u + lane / 4u, r1 = r0 + 8u;
+        float l0 = l[w][0], l1 = l[w][1];
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+        const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int col = n * 8u + c;
+            if (r0 < q_len) *reinterpret_cast<__nv_bfloat162 *>(out + (b * p.tq + r0) * p.ld_o + h * 64u + col) = __floats2bfloat162_rn(o[w][n][0] * i0, o[w][n][1] * i0);
+            if (r1 < q_len) *reinterpret_cast<__nv_bfloat162 *>(out + (b * p.tq + r1) * p.ld_o + h * 64u + col) = __floats2bfloat162_rn(o[w][n][2] * i1, o[w][n][3] * i1);
+        }
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.17 family
 // tile-codegen:begin attention.window_tiles.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -22905,9 +23297,32 @@ extern "C" __global__ void antfly_pack_batched_bf16_matrices(
 // tile-codegen:end tensor.layout.direct.45 family
 
 // tile-codegen:begin sampling.categorical family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// The final-logit softcap over a logit rounded to BF16, in the operation
+// order of the BF16-logit softcap entry (`antfly_softcap_bf16_logits_f32`,
+// an `--fmad=false` image: tanhf's expansion with its fused multiply-adds
+// and separate roundings elsewhere), so a capped logit is that entry's bits.
+__device__ __forceinline__ float antfly_softcap_bf16_logit_f32(float raw, float cap) {
+    const float x = __bfloat162float(__float2bfloat16_rn(raw));
+    const float u = __fdiv_rn(x, cap);
+    const float a = fabsf(u);
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(__fmul_rn(a, __int_as_float(0x4038AA3B))));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(__fadd_rn(e, 1.0f)));
+    const float wide = copysignf(a >= __int_as_float(0x41102CB4) ? 1.0f : __fmaf_rn(r, -2.0f, 1.0f), u);
+    const float u2 = __fmul_rn(u, u);
+    float p = __fmaf_rn(__int_as_float(0x3C80F082), u2, __int_as_float(0xBD563CAE));
+    p = __fmaf_rn(p, u2, __int_as_float(0x3E085941));
+    p = __fmaf_rn(p, u2, __int_as_float(0xBEAAA9ED));
+    p = __fmaf_rn(p, u2, 0.0f);
+    const float narrow = __fmaf_rn(p, u, u);
+    return __fmul_rn(a >= __int_as_float(0x3F19999A) ? wide : narrow, cap);
+}
+
+// `cap` > 0: the logits are uncapped and each is capped as it is read
+// (the softcap pass folded in); 0: the logits arrive capped.
 extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
-    const float *logits, float *conditioning, const float *uniforms,
-    unsigned *results, unsigned width, float temperature) {
+    const float *logits, unsigned short *conditioning, const float *uniforms,
+    unsigned *results, unsigned width, float temperature, float cap) {
     constexpr unsigned bins = 256, warp_size = 32, warps = 8;
     __shared__ double masses[bins], moments[bins];
     __shared__ float peaks[warps];
@@ -22915,16 +23330,19 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
     __shared__ double target;
     unsigned tid = threadIdx.x, warp = tid / warp_size, lane = tid % warp_size;
     size_t base = (size_t)blockIdx.x * width;
+    auto logit = [&](size_t j) { const float raw = logits[base + j]; return cap > 0.0f ? antfly_softcap_bf16_logit_f32(raw, cap) : raw; };
     unsigned *result = results + (size_t)blockIdx.x * 3;
     if (!tid) invalid = 0;
     __syncthreads();
     float peak = -__int_as_float(0x7f800000);
     unsigned best = ~0u;
     for (size_t j = tid; j < width; j += bins) {
-        float v = __fdiv_rn(logits[base+j], temperature);
+        float v = __fdiv_rn(logit(j), temperature);
         if (!isfinite(v)) atomicOr(&invalid, 1u);
         unsigned bits = __float_as_uint(v);
-        conditioning[base+j] = __uint_as_float((bits + 0x7fff + ((bits>>16)&1)) & 0xffff0000u);
+        // The BF16 rounding of the scaled logit, as BF16 storage (the same
+        // value the F32 rows held with their low half cleared).
+        conditioning[base+j] = (unsigned short)((bits + 0x7fff + ((bits>>16)&1)) >> 16);
         if (v > peak) { peak = v; best = (unsigned)j; }
     }
     for (unsigned d = warp_size/2; d; d /= 2) {
@@ -22949,7 +23367,7 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
         size_t a = (size_t)bin * span, end = min((size_t)width, a + span);
         double sum = 0, moment = 0;
         for (size_t j = a + lane; j < end; j += warp_size) {
-            float delta = __fsub_rn(__fdiv_rn(logits[base+j], temperature), peak);
+            float delta = __fsub_rn(__fdiv_rn(logit(j), temperature), peak);
             float weight = expf(delta);
             sum += weight;
             if (weight > 0) moment += (double)weight * delta;
@@ -22976,7 +23394,7 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
         size_t a = (size_t)selected_bin * span, end = min((size_t)width, a + span);
         double cumulative = masses[selected_bin];
         for (size_t j = a; j < end; ++j) {
-            float delta = __fsub_rn(__fdiv_rn(logits[base+j],temperature),peak);
+            float delta = __fsub_rn(__fdiv_rn(logit(j),temperature),peak);
             cumulative += expf(delta);
             if (cumulative > target) { result[1] = (unsigned)j; break; }
         }

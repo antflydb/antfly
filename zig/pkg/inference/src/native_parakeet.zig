@@ -451,14 +451,22 @@ pub const Model = struct {
         source.* = null;
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
+        // The encoder's F32 matrices run as F16 slots, rounded at load into
+        // the slot's own buffer (the F16 export's choice, `tensorType`); the
+        // TDT decoder stays F32. The download stays the F32 checkpoint.
+        const checkpoint = tensor_store.singleSafetensorsReader();
         for (names) |name| {
             if (decoder_lane and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
-            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
-            weight_bytes += ref.byte_len;
+            const half = if (checkpoint) |reader| if (reader.header.tensors.get(name)) |meta|
+                meta.dtype == .f32 and tensorType(.f16, name, meta.shape) == .F16
+            else
+                false else false;
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref, .round_f16_slot = half });
+            weight_bytes += if (half) ref.byte_len / 2 else ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
         try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
@@ -556,6 +564,10 @@ pub const Model = struct {
         const initialized = platform.time.monotonicNs();
         compute.wide_f32_vendor = true;
         compute.fused_residual_layer_norm = true;
+        // The subsampling's pointwise convolutions as channel-major F32 GEMMs.
+        compute.pointwise_conv_vendor = true;
+        // Relative attention reads the token-major projections in place.
+        compute.token_major_relative_attention = true;
         {
             compute.runtime_policy.workspace_bytes = 32 << 20;
         }

@@ -224,17 +224,8 @@ pub fn ensurePromptCacheStorage(cache: *PrefixCache, config: pool.KvPoolConfig, 
     return cache.ensureStorage(config);
 }
 
-test "a Metal pool keeps no host KV mirror for a request that decodes through planned steps" {
-    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
-    const env = @import("../backends/metal_runtime.zig").TestEnvOverride;
+test "a Metal pool keeps no host KV mirror for a model that decodes through planned steps" {
     const config = Config{ .family = .qwen3, .num_hidden_layers = 2, .num_attention_heads = 2, .num_key_value_heads = 1, .hidden_size = 64, .position_encoding = .rope };
-    {
-        const unset = try env.set("ANTFLY_GPT_PLAIN_KV", "0");
-        defer unset.restore();
-        try std.testing.expect(generationPoolPlan(.metal, .f16, &config).store_cpu_bytes);
-    }
-    const planned = try env.set("ANTFLY_GPT_PLAIN_KV", "1");
-    defer planned.restore();
     try std.testing.expect(!generationPoolPlan(.metal, .f16, &config).store_cpu_bytes);
     // Other backends keep their own policy.
     try std.testing.expect(generationPoolPlan(.native, .f16, &config).store_cpu_bytes);

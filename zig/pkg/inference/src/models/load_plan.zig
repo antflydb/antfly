@@ -988,12 +988,11 @@ const DeciderCudaWeightInventory = struct {
 /// The Decider CUDA uploader keeps BF16 matrices at two bytes per element and
 /// widens vectors. The bound covers both packed and per-tensor upload paths.
 fn deciderCudaLoadPlan(man: manifest_mod.ModelManifest) !?ModelLoadAdmissionPlan {
-    return deciderPlanForPrecision(man, @import("decider.zig").deciderNf4Enabled(man.decider_declared));
+    return deciderPlanForPrecision(man, false);
 }
 
 fn deciderPlanForPrecision(man: manifest_mod.ModelManifest, nf4: bool) !?ModelLoadAdmissionPlan {
-    if (!man.decider_declared or man.decider_unsupported or man.nativeCompanion() != .none or
-        @import("antfly_platform").env.getenvBool("ANTFLY_DECIDER_CUDA_FP32")) return null;
+    if (!man.decider_declared or man.decider_unsupported or man.nativeCompanion() != .none) return null;
     var inventory: DeciderCudaWeightInventory = .{ .nf4 = nf4 };
     var budget = DeciderCudaWeightInventory.metadata_budget;
     var encoded: usize = 0;

@@ -22,7 +22,8 @@ spec: {"kind": whisper|parakeet|diar|gliner|eg2, "model": dir, "dtype": "float16
        "device": "cuda", "cases": [{"name", "warm", "n", ...case fields}]}
 
 Case fields by kind:
-  whisper   audio (16 kHz mono WAV)
+  whisper   audio (16 kHz mono WAV), batch (up to 30 s: the same recording
+            N times, one batch, as N concurrent requests)
   parakeet  audio, batch (the same recording N times, one padded batch)
   diar      audio
   gliner    texts (list), labels; more than one text runs batch_extract_entities
@@ -108,9 +109,11 @@ with torch.inference_mode():
         def make(case):
             raw = wav(case["audio"])
             long = len(raw) > 30 * 16000
+            b = case.get("batch", 1)
+            assert b == 1 or not long, "batched whisper cases are up to 30 s"
 
             def run(i):
-                a = pcm(raw, i)
+                a = pcm(raw, i) if b == 1 else [pcm(raw, i + k) for k in range(b)]
                 if long:
                     x = proc(
                         a,
@@ -136,9 +139,13 @@ with torch.inference_mode():
                     condition_on_prev_tokens=False,
                 )
                 seq = ids.sequences if hasattr(ids, "sequences") else ids
-                return {
-                    "text": proc.batch_decode(seq, skip_special_tokens=True)[0].strip()
-                }
+                texts = [
+                    t.strip() for t in proc.batch_decode(seq, skip_special_tokens=True)
+                ]
+                out = {"text": texts[0]}
+                if b > 1:
+                    out["texts"] = texts
+                return out
 
             return run
     elif kind == "parakeet":

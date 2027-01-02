@@ -446,8 +446,6 @@ fn prepareGroup(backend: compute.BackendKind, allocator: Allocator, config: *con
             }
             return err;
         };
-        if (backend == .wasm and prepared.query_width != 0)
-            _ = try @import("../architectures/gliner/boundary_head.zig").planShape(config, .{ .batch = prepared.samples.len, .text_length = prepared.word_width, .queries = prepared.query_width }, options.pipeline.head_limits);
         return prepared;
     }
 }
@@ -601,9 +599,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
             var result = if (gate) |active|
                 try long_executor.executeQualified(cb, allocator, config, tokenizer, &item, long_options, active)
             else switch (cb.kind()) {
-                .native => try long_executor.executeNative(cb, allocator, config, tokenizer, &item, long_options),
-                .wasm => try long_executor.executeBrowser(cb, allocator, config, tokenizer, &item, long_options),
-                .metal, .cuda => try long_executor.executeDevice(cb, allocator, config, tokenizer, &item, long_options),
+                .native, .wasm, .metal, .cuda => try long_executor.executeDevice(cb, allocator, config, tokenizer, &item, long_options),
                 else => return error.UnsupportedGlinerBoundaryBackend,
             };
             defer result.deinit();
@@ -648,18 +644,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
         var result = if (options.compiled_session) |session|
             try @import("../pipelines/gliner_boundary_program.zig").run(session, allocator, config, &prepared, schemas, pipeline_options, engine_options)
         else switch (cb.kind()) {
-            .wasm => native: {
-                var encoded = try engine.encodeNative(cb, allocator, config, &prepared, engine_options);
-                defer encoded.deinit();
-                try progress(options, index, "decoding");
-                break :native try pipeline.runNative(cb, allocator, config, &prepared, schemas, .{
-                    .text_states = encoded.text_states,
-                    .query_states = encoded.query_states,
-                    .classification_states = encoded.classification_states,
-                    .text_lengths = encoded.text_lengths,
-                }, pipeline_options);
-            },
-            .native, .metal, .cuda => device: {
+            .native, .metal, .cuda, .wasm => device: {
                 var device_limits = options.device;
                 device_limits.encoder = engine_options.limits;
                 break :device (try device_request.run(cb, allocator, config, &prepared, schemas, .{
@@ -668,6 +653,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
                     .limits = device_limits,
                     .pipeline = pipeline_options,
                     .plan_cache = options.plan_cache,
+                    .encoder_scope = engine_options.scope,
                 })).outputs;
             },
             else => return error.UnsupportedGlinerBoundaryBackend,
@@ -2309,7 +2295,7 @@ test "boundary qualification native full-context groups fit the planned head bud
     defer context.deinit();
     const cb = compute.ComputeBackend{ .ptr = &context, .vtable = &native.vtable_impl };
     options.device.head.max_device_bytes = 1;
-    try std.testing.expectError(error.ResourceLimitExceeded, long_executor.executeNative(&cb, a, &config, tok.tokenizer(), &request.items[0], options));
+    try std.testing.expectError(error.ResourceLimitExceeded, long_executor.executeDevice(&cb, a, &config, tok.tokenizer(), &request.items[0], options));
     options.device.head = .{};
     const recovered = try long_executor.planGeometry(.native, a, &config, tok.tokenizer(), &request.items[0], options, &receiver);
     try std.testing.expectEqual(usage.prompt_tokens, recovered.prompt_tokens);

@@ -47,14 +47,6 @@ pub const Config = struct {
     /// Documents scored in one forward (`scoreDocuments`), as the text
     /// pipeline batches pairs.
     batch_size: usize = 8,
-    /// Score through a plan (true) or on the backend directly (false).
-    /// Unset, Metal and CUDA plan: Metal is faster planned (one image 463
-    /// against 571 ms on an M4 Max), and on CUDA the planned forward relaunches
-    /// its recorded frames and replays them without its calls, level with
-    /// the direct forward (GB10: one image 148.1 against 148.1 ms; see
-    /// plan-execution.md, "Qwen3 reranker forward replay"). `gpt rerank`
-    /// times both arms.
-    planned: ?bool = null,
 };
 
 pub const Document = struct {
@@ -348,7 +340,13 @@ pub const Pipeline = struct {
         };
         defer if (batch != 1) cb.free(embeddings);
 
-        const planned = (self.config.planned orelse true) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal);
+        // Metal and CUDA score only through a plan: Metal is faster planned
+        // (one image 463 against 571 ms on an M4 Max), and on CUDA the
+        // planned forward relaunches its recorded frames and replays them
+        // without its calls, level with the direct forward (GB10: one image
+        // 148.1 against 148.1 ms; plan-execution.md, "Qwen3 reranker forward
+        // replay").
+        const planned = cb.kind() == .cuda or cb.kind() == .metal;
         return (try self.scoreBatchDevice(embeddings, batch, seq_len, visual_total, layer_count, positions, mask, deepstack, final_rows, planned, if (packing) starts else null)) orelse error.UnsupportedOperation;
     }
 
@@ -451,7 +449,7 @@ pub const Pipeline = struct {
         hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, visual_total, @backingInt(cb.kind()), total_rows, @intFromBool(packed_starts != null) }));
         var direct = cb.*;
         const logits = if (planned)
-            (try plan_mod.runDetachedReplayable(cb.*, multimodalPlans(), hasher.final(), plan_mod.streamedReplayOptions(cb), Forward, forward, .{ .inputs = replay_inputs.items, .host = 0 })) orelse try forward.run(&direct)
+            try plan_mod.requireSupported(multimodalPlans(), "the Qwen3-VL reranker forward", try plan_mod.runDetachedReplayable(cb.*, multimodalPlans(), hasher.final(), plan_mod.streamedReplayOptions(cb), Forward, forward, .{ .inputs = replay_inputs.items, .host = 0 }))
         else
             try forward.run(&direct);
         defer cb.free(logits);

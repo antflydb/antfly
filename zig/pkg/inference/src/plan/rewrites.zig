@@ -32,13 +32,12 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     // yet checked against their unfused ones.
     const norm_add = backend.vtable.rmsNormAddTensor != null and backend.kind() == .metal;
     const norm_add_scale = norm_add and backend.vtable.rmsNormAddOutputScaleTensor != null;
-    const greedy = backend.vtable.linearNoBiasArgmaxLastRowSuppressTensor != null and backend.kind() == .metal;
     const gated = backend.vtable.linearNoBiasActivationRhsProjection != null and backend.kind() == .metal;
     const norm_add_norm = norm_add and backend.vtable.rmsNormAddRmsNormTensor != null;
-    if (gated and greedy and heads and norm_add_scale and norm_add_norm) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (gated and greedy and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (greedy and heads and norm_add_scale) return &(greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (greedy and heads and norm_add) return &(greedy_head_rules ++ norm_add_rules ++ head_norm_rope_rules);
+    const post_scale = backend.vtable.parallelFfnPostResidual != null and backend.kind() == .metal;
+    if (post_scale and gated and heads and norm_add_scale and norm_add_norm) return &(parallel_ffn_post_scale_rules ++ gated_rhs_projection_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
+    if (gated and heads and norm_add_scale and norm_add_norm) return &(gated_rhs_projection_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
+    if (gated and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (heads and norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (heads and norm_add) return &(norm_add_rules ++ head_norm_rope_rules);
     if (norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules);
@@ -47,23 +46,24 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     return &.{};
 }
 
-/// A greedy step's head: the vocabulary projection read only by an argmax.
-/// A backend that can choose the token without scoring every row exactly
-/// (Metal's Q6_K head screen) runs both as its fused greedy entry; it
-/// declines wherever it would score every row anyway.
-const greedy_head_rules = [_]Rewrite{.{
-    .name = "greedy-head",
+/// The parallel FFN epilogue followed by the layer's output scale:
+/// `parallelFfnPostResidual(...) * s`. A backend that applies the scale in
+/// the epilogue's last pass runs both as one kernel; it declines where the
+/// scale is not one F32.
+const parallel_ffn_post_scale_rules = [_]Rewrite{.{
+    .name = "parallel-ffn-post-residual-scale",
     .pattern = &.{
-        .{ .op = .linearNoBias },
-        .{ .op = .argmaxTokenTensor, .inputs = &.{.{ .from = 0 }} },
+        .{ .op = .parallelFfnPostResidual },
+        .{ .op = .multiply, .inputs = &.{.{ .from = 0, .operand = 0 }} },
     },
     .apply = struct {
         fn apply(match: *const Match) anyerror!?ops.CT {
-            const linear = try match.args(.linearNoBias, 0);
-            const argmax = try match.args(.argmaxTokenTensor, 1);
-            const rows: usize, const in_dim: usize, const out_dim: usize = .{ linear[3], linear[4], linear[5] };
-            if (rows != 1 or argmax[2] != out_dim) return null;
-            return match.backend().linearNoBiasArgmaxLastRowSuppressTensor(linear[1], linear[2], rows, in_dim, out_dim, argmax[3]);
+            const post = try match.args(.parallelFfnPostResidual, 0);
+            const scale = try match.args(.multiply, 1);
+            if (post[1].output_scale != null) return null;
+            var request = post[1].*;
+            request.output_scale = scale[2];
+            return match.backend().parallelFfnPostResidual(&request);
         }
     }.apply,
 }};
@@ -236,10 +236,10 @@ pub fn forConvertedDense(backend: *const ops.ComputeBackend) []const Rewrite {
     const slots = decoder.ensureLinearSlot != null and decoder.applyLinear != null;
     const heads = backend.vtable.rmsNormHeadsRope != null;
     const norms = slots and decoder.ensureLayerNormSlot != null and decoder.applyLinearLayerNorm != null and decoder.applyFfnLayerNorm != null;
-    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
-    if (norms) return &(layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
-    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
-    if (slots) return &(resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
+    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
+    if (norms) return &(layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
+    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
+    if (slots) return &(resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
     return forBackend(backend);
 }
 
@@ -375,10 +375,40 @@ const resident_linear_no_bias_rules = [_]Rewrite{.{
 fn applyResidentLinearNoBias(match: *const Match) anyerror!?ops.CT {
     const args = try match.args(.linearNoBias, 0);
     const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[3], args[4], args[5] };
-    if (rows < resident_linear_min_rows) return null;
+    // Every row count: without the slot the backend's own `linearNoBias`
+    // copies the weight into a request slot on every forward (about 0.85 ms
+    // a 768 x 3072 matrix on an M4 Max, whatever the rows).
+    _ = rows;
     const backend = match.backend();
     const slot = (try match.linearSlot(&.{ .weight = args[2], .bias = null, .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
     return backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim });
+}
+
+/// `linearNoBiasPair` (a gated FFN's gate and up projections over one
+/// input) through two resident slots, for the same reason as
+/// `resident-linear-no-bias`. Like `resident-linear-triple`, the pattern's
+/// single node is the whole match and the second result goes to its `extra`.
+const resident_linear_no_bias_pair_rules = [_]Rewrite{.{
+    .name = "resident-linear-no-bias-pair",
+    .pattern = &.{.{ .op = .linearNoBiasPair }},
+    .apply = applyResidentLinearNoBiasPair,
+}};
+
+fn applyResidentLinearNoBiasPair(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.linearNoBiasPair, 0);
+    const in_dim: usize, const out_dim: usize = .{ args[5], args[6] };
+    const backend = match.backend();
+    const first_slot = (try match.linearSlot(&.{ .weight = args[2], .bias = null, .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const second_slot = (try match.linearSlot(&.{ .weight = args[3], .bias = null, .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const first = (try backend.decoderRuntimeApplyLinear(&.{ .slot = first_slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim })) orelse return null;
+    errdefer backend.free(first);
+    const second = (try backend.decoderRuntimeApplyLinear(&.{ .slot = second_slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim })) orelse {
+        backend.free(first);
+        return null;
+    };
+    const root = match.nodes[match.nodes.len - 1];
+    root.extra[0].inner = second;
+    return first;
 }
 
 /// `linearTriple` (BERT's fused Q/K/V projection): the one multi-output op

@@ -2129,6 +2129,8 @@ pub const KernelModule = struct {
     rms_norm_bare_f32: driver_mod.CUfunction = null,
     rms_norm_triple_f32_register_2816: driver_mod.CUfunction = null,
     parallel_ffn_post_residual_f32_register_2816: driver_mod.CUfunction = null,
+    rms_norm_branch_pair_residual_scale_f32: driver_mod.CUfunction = null,
+    rms_norm_triple_projection_f32: driver_mod.CUfunction = null,
     top8_f32_warp_128: driver_mod.CUfunction = null,
     gemma4_a4b_rms_norm_triple_f32: driver_mod.CUfunction = null,
     gemma4_a4b_parallel_ffn_post_residual_f32: driver_mod.CUfunction = null,
@@ -2227,6 +2229,7 @@ pub const KernelModule = struct {
     attention_tiles_long_f16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_bf16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_f16kv_d64_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_f16kv_bf16out_d64_token_major: driver_mod.CUfunction = null,
     attention_tiles_shared_ready: u16 = 0,
     /// Generated from `tile/attention_unmasked.zig` window and register tiles.
     attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
@@ -2455,6 +2458,7 @@ pub const KernelModule = struct {
     sdpa_f32_hd72_values_ordered_q8: driver_mod.CUfunction = null,
     categorical_entropy_bf16_rows_256: driver_mod.CUfunction = null,
     row_softmax_f32_vec4_block1024: driver_mod.CUfunction = null,
+    row_softmax_bf16_vec4_block1024_bf16: driver_mod.CUfunction = null,
     selected_token_logprobs_f32: driver_mod.CUfunction = null,
     primitive_gather_f32: driver_mod.CUfunction = null,
     primitive_gather_bf16_f32: driver_mod.CUfunction = null,
@@ -2644,7 +2648,7 @@ pub const KernelModule = struct {
             "rms_channel_source_bf16_values_f32",
             "rms_channel_source_finish_bf16_values_f32",
         }) |program| if (comptime std.mem.eql(u8, field, program)) return "antfly_" ++ field ++ "_kernel";
-        if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024") or std.mem.eql(u8, field, "row_softmax_bf16_vec4_block1024_bf16")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gated_delta_step_d128_k4")) return "antfly_" ++ field;
         if (std.mem.endsWith(u8, field, "_routed_row_gemv_rows2") or std.mem.endsWith(u8, field, "_q8_1_gemv") or
             std.mem.endsWith(u8, field, "_q8_1_routed_gemv")) return "antfly_" ++ field;
@@ -6543,6 +6547,87 @@ pub const KernelModule = struct {
         try launchRows(function, ctx, total_rows, &params);
     }
 
+    /// `antfly_rms_norm_triple_projection_f32`: one 256-thread block a row.
+    /// A null BF16 destination leaves that copy unwritten.
+    pub fn launchRmsNormTripleProjectionF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        function: driver_mod.CUfunction,
+        outputs: [3]buffer_mod.DeviceBuffer,
+        mirrors: [2]buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        weights: [3]buffer_mod.DeviceBuffer,
+        total_rows: usize,
+        dim: usize,
+        eps: f32,
+        third_scale: ?f32,
+    ) driver_mod.Error!void {
+        _ = self;
+        const count = try checkedTensorElements(total_rows, dim);
+        try checkBytes(input, count);
+        for (outputs) |buffer| try checkBytes(buffer, count);
+        for (weights) |buffer| try checkBytes(buffer, dim);
+        for (mirrors) |buffer| if (buffer.ptr != 0) try checkRawBytes(buffer, try checkedTensorElements(count, @sizeOf(u16)));
+        if (count == 0) return;
+        var first_ptr = outputs[0].ptr;
+        var first_bf16_ptr = mirrors[0].ptr;
+        var second_ptr = outputs[1].ptr;
+        var third_ptr = outputs[2].ptr;
+        var third_bf16_ptr = mirrors[1].ptr;
+        var input_ptr = input.ptr;
+        var w0 = weights[0].ptr;
+        var w1 = weights[1].ptr;
+        var w2 = weights[2].ptr;
+        var rows_u32 = try toU32(total_rows);
+        var dim_u32 = try toU32(dim);
+        var eps_value = eps;
+        var scale_value: f32 = third_scale orelse 1.0;
+        var flags: u32 = @as(u32, @intFromBool(mirrors[0].ptr != 0)) | (@as(u32, @intFromBool(mirrors[1].ptr != 0)) << 1) | (@as(u32, @intFromBool(third_scale != null)) << 2);
+        var params = launch_abi.addresses(.{ &first_ptr, &first_bf16_ptr, &second_ptr, &third_ptr, &third_bf16_ptr, &input_ptr, &w0, &w1, &w2, &rows_u32, &dim_u32, &eps_value, &scale_value, &flags });
+        try launchRows(function, ctx, total_rows, &params);
+    }
+
+    /// `antfly_rms_norm_branch_pair_residual_scale_f32`: one 256-thread
+    /// block a row.
+    pub fn launchRmsNormBranchPairResidualScaleF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        function: driver_mod.CUfunction,
+        dst: buffer_mod.DeviceBuffer,
+        first: buffer_mod.DeviceBuffer,
+        first_weight: buffer_mod.DeviceBuffer,
+        second: buffer_mod.DeviceBuffer,
+        second_weight: buffer_mod.DeviceBuffer,
+        combined_weight: buffer_mod.DeviceBuffer,
+        residual: buffer_mod.DeviceBuffer,
+        scalar: buffer_mod.DeviceBuffer,
+        total_rows: usize,
+        dim: usize,
+        eps: f32,
+        round_bf16: bool,
+    ) driver_mod.Error!void {
+        _ = self;
+        const count = try checkedTensorElements(total_rows, dim);
+        for ([_]buffer_mod.DeviceBuffer{ dst, first, second, residual }) |buffer| try checkBytes(buffer, count);
+        for ([_]buffer_mod.DeviceBuffer{ first_weight, second_weight, combined_weight }) |buffer| try checkBytes(buffer, dim);
+        try checkBytes(scalar, 1);
+        if (count == 0) return;
+        var dst_ptr = dst.ptr;
+        var first_ptr = first.ptr;
+        var first_weight_ptr = first_weight.ptr;
+        var second_ptr = second.ptr;
+        var second_weight_ptr = second_weight.ptr;
+        var combined_weight_ptr = combined_weight.ptr;
+        var residual_ptr = residual.ptr;
+        var scalar_ptr = scalar.ptr;
+        var rows_u32 = try toU32(total_rows);
+        var dim_u32 = try toU32(dim);
+        var eps_value = eps;
+        var round_u32: u32 = @intFromBool(round_bf16);
+        var params = launch_abi.addresses(.{ &dst_ptr, &first_ptr, &first_weight_ptr, &second_ptr, &second_weight_ptr, &combined_weight_ptr, &residual_ptr, &scalar_ptr, &rows_u32, &dim_u32, &eps_value, &round_u32 });
+        try launchRows(function, ctx, total_rows, &params);
+    }
+
     pub fn launchGemma4A4BParallelFfnPostResidualF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -8278,6 +8363,29 @@ pub const KernelModule = struct {
                 const desc = comptime attention_unmasked.tilesLongF16Kv(width);
                 const function = @field(self, desc.name["antfly_".len..]) orelse return false;
                 return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, mask, batch, seq, heads, dim, scale);
+            }
+        }
+        return false;
+    }
+
+    /// `launchAttentionTilesLongF16Kv` writing BF16 output rows
+    /// (`attention_unmasked.tilesLongF16KvBf16Out`): the same rows rounded
+    /// as the separate BF16 staging rounds them. False where the long F16
+    /// key/value schedule declines or the image lacks the entry.
+    pub fn launchAttentionTilesLongF16KvBf16Out(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, scale: f32) driver_mod.Error!bool {
+        if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
+        if (ctx.info.compute_major < 8 or seq < attention_unmasked.tile_long_min_keys) return false;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
+        try checkRawBytes(dst, count * 2);
+        try checkRawBytes(q, count * 4);
+        try checkRawBytes(k, count * 2);
+        try checkRawBytes(v, count * 2);
+        if (k.ptr % 16 != 0 or v.ptr % 16 != 0 or dst.ptr % 4 != 0) return false;
+        inline for (attention_unmasked.tile_long_f16kv_widths) |width| {
+            if (dim == width) {
+                const desc = comptime attention_unmasked.tilesLongF16KvBf16Out(width);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return false;
+                return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, .{}, batch, seq, heads, dim, scale);
             }
         }
         return false;
@@ -11958,6 +12066,23 @@ pub const KernelModule = struct {
         try launchBlocks(fn_ptr, ctx, rows, 1024, &params);
     }
 
+    /// `antfly_row_softmax_bf16_vec4_block1024_bf16`: rows of BF16 values
+    /// in, BF16 probabilities out, one 1,024-thread block a row.
+    pub fn launchWideRowSoftmaxBf16(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
+        if (rows == 0 or width == 0 or width % 4096 != 0) return error.InvalidCudaState;
+        const count = try checkedTensorElements(rows, width);
+        _ = try toU32(count);
+        try checkRawBytes(output, try checkedTensorElements(count, @sizeOf(u16)));
+        try checkRawBytes(input, try checkedTensorElements(count, @sizeOf(u16)));
+        if (input.ptr % 8 != 0) return error.InvalidCudaState;
+        const fn_ptr = self.row_softmax_bf16_vec4_block1024_bf16 orelse return error.CudaKernelUnavailable;
+        var out = output.ptr;
+        var src = input.ptr;
+        var columns = try toU32(width);
+        var params = launch_abi.addresses(.{ &out, &src, &columns });
+        try launchBlocks(fn_ptr, ctx, rows, 1024, &params);
+    }
+
     pub fn launchPrimitiveSoftmaxF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -12012,12 +12137,14 @@ pub const KernelModule = struct {
         try launchBlocks(function, ctx, selected_count, 256, &params);
     }
 
-    pub fn launchCategoricalEntropyRows(self: *KernelModule, ctx: *context_mod.CudaContext, logits: buffer_mod.DeviceBuffer, signal: buffer_mod.DeviceBuffer, uniforms: buffer_mod.DeviceBuffer, results: buffer_mod.DeviceBuffer, rows: usize, width: usize, temperature: f32) !void {
+    /// `cap` > 0 caps each logit as the kernel reads it (the BF16-logit
+    /// softcap's arithmetic); 0 takes the logits as given.
+    pub fn launchCategoricalEntropyRows(self: *KernelModule, ctx: *context_mod.CudaContext, logits: buffer_mod.DeviceBuffer, signal: buffer_mod.DeviceBuffer, uniforms: buffer_mod.DeviceBuffer, results: buffer_mod.DeviceBuffer, rows: usize, width: usize, temperature: f32, cap: f32) !void {
         const operation = self.categorical_entropy_bf16_rows_256 orelse return error.CudaKernelUnavailable;
-        if (rows == 0 or width == 0 or !(temperature > 0) or !std.math.isFinite(temperature)) return error.InvalidShape;
+        if (rows == 0 or width == 0 or !(temperature > 0) or !std.math.isFinite(temperature) or !(cap >= 0) or !std.math.isFinite(cap)) return error.InvalidShape;
         const count = try checkedTensorElements(rows, width);
         try checkBytes(logits, count);
-        try checkBytes(signal, count);
+        try checkRawBytes(signal, try checkedTensorElements(count, @sizeOf(u16)));
         try checkBytes(uniforms, rows);
         try checkBytes(results, try checkedTensorElements(rows, 3));
         var logits_ptr = logits.ptr;
@@ -12026,7 +12153,8 @@ pub const KernelModule = struct {
         var results_ptr = results.ptr;
         var columns = try toU32(width);
         var scale = temperature;
-        var args = launch_abi.addresses(.{ &logits_ptr, &signal_ptr, &uniforms_ptr, &results_ptr, &columns, &scale });
+        var cap_value = cap;
+        var args = launch_abi.addresses(.{ &logits_ptr, &signal_ptr, &uniforms_ptr, &results_ptr, &columns, &scale, &cap_value });
         try launchBlocks(operation, ctx, rows, 256, &args);
     }
 

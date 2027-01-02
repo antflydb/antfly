@@ -115,6 +115,49 @@ fn promptIds(buffer: []u32) void {
     for (buffer, 0..) |*id, i| id.* = @intCast(100 + (i * 7919) % 150_000);
 }
 
+/// Total variation between the softmax distributions of two logit rows
+/// over the reference's 20 most likely tokens, as the image tests measure
+/// against vLLM: far in the tail, logits differ between schedules without
+/// moving probability.
+fn totalVariation(reference: []const f32, candidate: []const f32) f64 {
+    var maxima: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) };
+    for (reference, candidate) |a, b| {
+        maxima[0] = @max(maxima[0], a);
+        maxima[1] = @max(maxima[1], b);
+    }
+    var sums: [2]f64 = .{ 0, 0 };
+    for (reference, candidate) |a, b| {
+        sums[0] += @exp(@as(f64, a - maxima[0]));
+        sums[1] += @exp(@as(f64, b - maxima[1]));
+    }
+    var top: [20]usize = undefined;
+    var count: usize = 0;
+    for (reference, 0..) |value, i| {
+        var at = count;
+        if (count == top.len) {
+            if (value <= reference[top[top.len - 1]]) continue;
+            at = top.len - 1;
+        }
+        while (at > 0 and reference[top[at - 1]] < value) : (at -= 1) top[at] = top[at - 1];
+        top[at] = i;
+        if (count < top.len) count += 1;
+    }
+    var total: f64 = 0;
+    for (top[0..count]) |i| total += @abs(@exp(@as(f64, reference[i] - maxima[0])) / sums[0] - @exp(@as(f64, candidate[i] - maxima[1])) / sums[1]);
+    return total / 2;
+}
+
+/// `expectAgreement`, except that a different winner also passes where the
+/// two distributions are within `max_variation` of each other over the
+/// reference's top 20: the winner of a nearly flat distribution is not a
+/// prediction either engine makes.
+fn expectDistributionAgreement(label: []const u8, reference: []const f32, candidate: []const f32, vocab: usize, bound: f32, max_variation: f64) !void {
+    const result = Comparison.of(reference, candidate, vocab);
+    const variation = totalVariation(reference[0..vocab], candidate[0..vocab]);
+    std.debug.print("Inkling ops {s}: max logit difference {d:.4}, winners {d}/{d}, reference margin {d:.4}, total variation {d:.4}\n", .{ label, result.max_difference, result.reference_best, result.candidate_best, result.margin, variation });
+    try std.testing.expect(result.agrees(bound) or (result.max_difference <= bound and variation <= max_variation));
+}
+
 fn expectAgreement(label: []const u8, reference: []const f32, candidate: []const f32, vocab: usize, bound: f32) !void {
     const result = Comparison.of(reference, candidate, vocab);
     std.debug.print("Inkling ops {s}: max logit difference {d:.4}, winners {d}/{d}, reference margin {d:.4}\n", .{ label, result.max_difference, result.reference_best, result.candidate_best, result.margin });
@@ -369,8 +412,98 @@ test "Inkling 2 ops wide appends past the local window agree with narrower ones"
             filled[variant] += 1;
         }
     }
-    try expectAgreement("650-row against 100-row appends at 1,300 rows", results[1][0], results[0][0], vocab, 4);
-    for (1..suffix.len + 1) |i| try expectAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4);
+    // These ids are not text, so most positions are nearly flat: after the
+    // first suffix id the reference's best token has 0.24% of the mass and
+    // vLLM itself ranks 157 over 220 by 0.24 nats under its default schedule
+    // and by 0.33 under 256-token chunks. A different winner is accepted where
+    // the two distributions are as close as vLLM's schedules are to each
+    // other on these ids (total variation over the top 20 up to 0.037).
+    try expectDistributionAgreement("650-row against 100-row appends at 1,300 rows", results[1][0], results[0][0], vocab, 4, 0.02);
+    for (1..suffix.len + 1) |i| try expectDistributionAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4, 0.02);
+}
+
+test "Inkling 2 ops planned prefill with another sequence's steps between narrowed appends agrees with a plain prefill" {
+    try built_architectures.skipUnless(.inkling2);
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    const prompt_ops = @import("architectures/inkling2_ops_prompt.zig");
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+    // As a serving session interleaves them: a 1,300-token prompt whose
+    // appends narrow from 650 to 100 rows while a second sequence decodes,
+    // one planned step of it before each append.
+    var raw: [1300]u32 = undefined;
+    promptIds(&raw);
+    var ids: [raw.len]i32 = undefined;
+    for (raw, &ids) |id, *out| out.* = @intCast(id);
+    const prompt: @import("architectures/inkling2_chat.zig").Prompt = .{ .media = &.{}, .suffix = &ids, .initial_channel = null };
+    const neighbour_prompt = [_]u32{ 72, 1883, 13, 42, 977, 5, 3181, 64 };
+    const neighbour_steps = [_]u32{ 11, 29, 310, 4021, 88, 17, 2, 900 };
+    const Neighbour = struct {
+        cb: *const ops.ComputeBackend,
+        plan: *plan_mod.PlanCompute,
+        allocator: std.mem.Allocator,
+        model: *const inkling2.Model,
+        seq: *inkling2.Sequence,
+        vocab: usize,
+        logits: [neighbour_steps.len][]f32 = undefined,
+        taken: usize = 0,
+        narrowed: u32,
+
+        fn run(ctx: *anyopaque, committed: u32) anyerror!u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = committed;
+            if (self.taken < neighbour_steps.len) {
+                self.logits[self.taken] = try hostLogits(self.cb, self.allocator, try inkling2.stepPlanned(self.cb, self.plan, self.allocator, self.model, self.seq, neighbour_steps[self.taken]), self.vocab);
+                self.taken += 1;
+            }
+            return self.narrowed;
+        }
+    };
+    // The neighbour's steps without interleaving, for reference.
+    var alone: [neighbour_steps.len][]f32 = undefined;
+    var alone_count: usize = 0;
+    defer for (alone[0..alone_count]) |values| allocator.free(values);
+    {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, 32, 1, neighbour_prompt.len);
+        defer seq.deinit(cb);
+        cb.free(try inkling2.append(cb, allocator, &h.model, &seq, .{ .tokens = &neighbour_prompt }));
+        for (neighbour_steps) |id| {
+            alone[alone_count] = try hostLogits(cb, allocator, try inkling2.stepPlanned(cb, plan, allocator, &h.model, &seq, id), vocab);
+            alone_count += 1;
+        }
+    }
+    const capacity: u32 = raw.len + 2;
+    var timing: prompt_ops.Timing = .{};
+    const plain = blk: {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, 650);
+        defer seq.deinit(cb);
+        break :blk try hostLogits(cb, allocator, try prompt_ops.prefill(cb, plan, allocator, &h.model, null, null, &seq, prompt, 650, &timing, null), vocab);
+    };
+    defer allocator.free(plain);
+    var neighbour_seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, 32, 1, neighbour_prompt.len);
+    defer neighbour_seq.deinit(cb);
+    cb.free(try inkling2.append(cb, allocator, &h.model, &neighbour_seq, .{ .tokens = &neighbour_prompt }));
+    var neighbour: Neighbour = .{ .cb = cb, .plan = plan, .allocator = allocator, .model = &h.model, .seq = &neighbour_seq, .vocab = vocab, .narrowed = 100 };
+    defer for (neighbour.logits[0..neighbour.taken]) |values| allocator.free(values);
+    const interleaved = blk: {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, 650);
+        defer seq.deinit(cb);
+        break :blk try hostLogits(cb, allocator, try prompt_ops.prefillBetween(cb, plan, allocator, &h.model, null, null, &seq, prompt, 650, &timing, null, .{ .ctx = &neighbour, .func = Neighbour.run }), vocab);
+    };
+    defer allocator.free(interleaved);
+    // The hook runs before every append: thirteen appends of 100 rows, the
+    // first eight of them after one of the neighbour's steps each.
+    try std.testing.expectEqual(@as(usize, neighbour_steps.len), neighbour.taken);
+    try expectAgreement("prefill of 100-row appends with interleaved steps against 650-row appends", plain, interleaved, vocab, 4);
+    for (alone[0..neighbour.taken], neighbour.logits[0..neighbour.taken]) |reference, candidate|
+        try expectAgreement("neighbour step between another prompt's appends", reference, candidate, vocab, 0);
 }
 
 test "Inkling 2 ops planned prompts of 35,000 tokens run back to back on one plan" {
@@ -944,4 +1077,39 @@ test "Inkling 2 ops greedy head chooses the logits' argmax" {
     }
     std.debug.print("Inkling ops greedy head: {d} of {d} steps chose another token than the logits' argmax\n", .{ parted, steps });
     try std.testing.expect(parted <= 2);
+}
+
+test "Inkling 2 ops GGUF NVFP4 expert banks hold the checkpoint's NVFP4 banks" {
+    // The released GGUF's NVFP4 layers are the safetensors checkpoint's banks:
+    // after `Reader.projection` splits its blocks, codes and block scales are
+    // the same bytes, and each expert's F32 scale is the checkpoint's
+    // amax / denominator to the bit. So the routed NVFP4 kernels see the
+    // same operands from either source.
+    try built_architectures.skipUnless(.inkling2);
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const gguf_dir = platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR") orelse return error.SkipZigTest;
+    var source = try checkpoint.Checkpoint.open(allocator, dir);
+    defer source.deinit();
+    var manifest = try @import("models/manifest.zig").loadListingFromDir(allocator, gguf_dir);
+    defer manifest.deinit();
+    var gguf = try @import("architectures/inkling2_gguf.zig").Model.openForInspection(allocator, manifest.gguf_path orelse return error.SkipZigTest);
+    defer gguf.deinit();
+    for ([_]usize{ 0, checkpoint.nvfp4_layers - 1 }) |layer| for ([_]checkpoint.Projection{ .w13, .w2 }) |kind| {
+        const st = try source.experts(layer, kind);
+        var held = try gguf.reader.projection(layer, kind, gguf.text);
+        defer held.deinit();
+        const gg = held.weights();
+        try std.testing.expectEqual(checkpoint.ExpertFormat.nvfp4, gg.format);
+        try std.testing.expectEqualSlices(u8, st.weights, gg.weights);
+        try std.testing.expectEqualSlices(u8, st.block_scales, gg.block_scales);
+        const denominator: f32 = @bitCast(std.mem.readInt(u32, st.outer_denominator.?[0..4], .little));
+        const experts = st.outer_amax.?.len / 4;
+        try std.testing.expectEqual(experts * 4, gg.outer_amax.?.len);
+        for (0..experts) |e| {
+            const amax: f32 = @bitCast(std.mem.readInt(u32, st.outer_amax.?[e * 4 ..][0..4], .little));
+            const scale: f32 = @bitCast(std.mem.readInt(u32, gg.outer_amax.?[e * 4 ..][0..4], .little));
+            try std.testing.expectEqual(amax / denominator, scale);
+        }
+    };
 }

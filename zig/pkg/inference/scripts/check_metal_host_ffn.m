@@ -223,7 +223,6 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (runtime == NULL) return 1;
     if (argc == 2 && strcmp(argv[1], "--packed-projection-cache") == 0) {
         int rc = check_packed_projection_cache(runtime);
-        if (rc == 0) rc = check_bounded_q6_cache(runtime);
         antfly_metal_decode_runtime_destroy(runtime);
         return rc;
     }

@@ -44,6 +44,10 @@ pub const Config = struct {
     calibration_file: ?[]const u8 = null,
     resume_from: ?[]const u8 = null,
     backend: enum { cpu, metal } = .cpu,
+    /// `backend: metal`: record each step with a plan over the Metal
+    /// backend (one frame per segment), or issue its calls on the backend
+    /// directly.
+    planned: bool = false,
     epochs: u32 = 4,
     batch_size: u32 = 1,
     /// Group records of similar length into each batch, so a batch pads to
@@ -877,8 +881,9 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, c: Config, admission: *memory
     const originals = try permanent.alloc(run.Parameter, selected.len);
     for (selected, originals) |p, *o| o.* = .{ .name = p.name, .canonical_name = p.name, .dimensions = p.dimensions, .values = p.values, .kind = .original };
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
-    const execution: training.controller.Execution = if (c.backend == .metal) .resident_metal else .native;
-    const owner = try backend.Owner.init(a, &store, originals, selected, execution, .{}, null);
+    const execution: training.controller.Execution = if (c.backend != .metal) .native else if (c.planned) .planned_metal else .resident_metal;
+    // ANTFLY_LAYA_TRAIN_UNFRAMED: per-call submission on a plan too.
+    const owner = try backend.Owner.init(a, &store, originals, selected, execution, .{ .plan_frames = !@import("antfly_platform").env.getenvBool("ANTFLY_LAYA_TRAIN_UNFRAMED"), .plan_ask_optional = true }, null);
     defer owner.deinit();
     var cpu_vtable: @import("../../ops/ops.zig").ComputeBackend.VTable = undefined;
     @import("cpu.zig").install(&owner.cb, &cpu_vtable);
@@ -893,7 +898,7 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, c: Config, admission: *memory
         var dims: [8]i32 = undefined;
         if (t.shape.len > dims.len or t.data.len == 0) return error.InvalidLayaWeights;
         for (t.shape, dims[0..t.shape.len]) |dim, *dst| dst.* = std.math.cast(i32, dim) orelse return error.InvalidLayaWeights;
-        const value = if (execution == .native)
+        const value = if (!execution.isResident())
             try owner.cb.fromFloat32Shape(t.data, dims[0..t.shape.len])
         else
             try owner.cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = t.data, .shape = dims[0..t.shape.len] } }, .{});

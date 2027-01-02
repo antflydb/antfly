@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! `gpt rerank --model <dir> --input <file.json> [--batch B] [--repeat N]
-//! [--vary] [--eager] [--q8-tc] [--backend native|metal|cuda]`: one query against N documents through the
+//! [--vary] [--q8-tc] [--backend native|metal|cuda]`: one query against N documents through the
 //! reranking pipeline a served Qwen3 generative reranker uses (pointwise
 //! yes/no scoring, `--batch` pairs per forward, 8 like the server).
 //!
@@ -23,8 +23,7 @@
 //! tokens and the first pass's raw scores, so another runtime's scores for
 //! the same pairs can be compared by order and difference. `--vary` gives
 //! every pass new padded widths, as a stream of distinct requests has.
-//! The forward runs through the model's plans, or eagerly with `--eager`;
-//! `--compare` times both arms in one process. `--input` may repeat: every
+//! The forward runs through the model's plans. `--input` may repeat: every
 //! input runs against the one loaded model.
 //! `"image_documents": [{"text": "...", "images": ["a.png"]}]` in the input
 //! scores image documents through the Qwen3-VL multimodal pipeline instead.
@@ -52,8 +51,6 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     defer inputs.deinit(allocator);
     var batch: usize = 8;
     var vary = false;
-    var eager = false;
-    var compare = false;
     var q8_tc = false;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
@@ -62,10 +59,6 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         const arg = args.rest[i];
         if (std.mem.eql(u8, arg, "--vary")) {
             vary = true;
-        } else if (std.mem.eql(u8, arg, "--eager")) {
-            eager = true;
-        } else if (std.mem.eql(u8, arg, "--compare")) {
-            compare = true;
         } else if (std.mem.eql(u8, arg, "--q8-tc")) {
             q8_tc = true;
         } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--batch")) {
@@ -94,33 +87,21 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     std.debug.print("load_ms={d:.1}\n", .{@as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms});
     if (q8_tc) session_factory.setCudaQ8ActivationTiles(model.session, false);
 
-    // `--compare` times every input planned, then every input eagerly, in
-    // this one process; plans cannot be turned back on once off.
-    const arms: []const Arm = if (compare) &.{ .planned, .eager } else if (eager) &.{.eager} else &.{.planned};
-    for (arms) |arm| {
-        if (arm == .eager and model.session.backend() == .native) {
-            std.debug.print("arm=eager skipped: native text rerankers score only through their plan\n", .{});
-            continue;
-        }
-        if (arm == .eager) session_factory.disableSessionPlans(model.session);
-        for (inputs.items) |path| {
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
-            defer allocator.free(bytes);
-            const parsed = try std.json.parseFromSlice(Input, allocator, bytes, .{ .ignore_unknown_fields = true });
-            defer parsed.deinit();
-            const input = parsed.value;
-            if (input.documents.len == 0 and input.image_documents.len == 0) return error.InvalidArguments;
-            std.debug.print("arm={s} input={s}\n", .{ @tagName(arm), path });
-            if (input.image_documents.len != 0) {
-                try rerankImages(allocator, io, model, input, common.repeat, batch, arm == .planned);
-            } else {
-                try rerankTexts(allocator, io, model, input, batch, common.repeat, vary);
-            }
+    for (inputs.items) |path| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
+        defer allocator.free(bytes);
+        const parsed = try std.json.parseFromSlice(Input, allocator, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const input = parsed.value;
+        if (input.documents.len == 0 and input.image_documents.len == 0) return error.InvalidArguments;
+        std.debug.print("input={s}\n", .{path});
+        if (input.image_documents.len != 0) {
+            try rerankImages(allocator, io, model, input, common.repeat, batch);
+        } else {
+            try rerankTexts(allocator, io, model, input, batch, common.repeat, vary);
         }
     }
 }
-
-const Arm = enum { planned, eager };
 
 fn rerankTexts(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, batch: usize, repeat: usize, vary: bool) !void {
     const man = &model.manifest;
@@ -183,7 +164,7 @@ fn rerankTexts(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, i
 /// Image documents, scored through the Qwen3-VL multimodal reranking
 /// pipeline as the server scores a request's image documents: `--batch` to
 /// a forward, ordered by prompt length.
-fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, repeat: usize, batch: usize, planned: bool) !void {
+fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, repeat: usize, batch: usize) !void {
     const man = &model.manifest;
     const projector_path = man.gguf_projector_path orelse return error.MissingQwen3VlProjector;
     const gpt_config = session_factory.getGptConfig(model.session) orelse return error.MissingDecoderConfig;
@@ -217,7 +198,6 @@ fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, 
     var pipeline = try multimodal.Pipeline.init(allocator, &cb, model.tokenizer(), gpt_config, projector_path, .{
         .max_length = @min(man.maxTextSequenceLength(), qwen3vl_reranker.default_max_length),
         .batch_size = batch,
-        .planned = planned,
     });
     const documents = try allocator.alloc(multimodal.Document, input.image_documents.len);
     defer allocator.free(documents);
@@ -244,7 +224,9 @@ fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, 
     const warm = try allocator.dupe(f64, if (times.items.len > 1) times.items[1..] else times.items);
     defer allocator.free(warm);
     std.mem.sort(f64, warm, {}, std.sort.asc(f64));
-    std.debug.print("image_docs={d} prompt_tokens={d} first_ms={d:.2} warm_median_ms={d:.2} warm_min_ms={d:.2}\nscores:", .{ input.image_documents.len, tokens, times.items[0], warm[warm.len / 2], warm[0] });
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(std.mem.sliceAsBytes(scores));
+    std.debug.print("image_docs={d} prompt_tokens={d} first_ms={d:.2} warm_median_ms={d:.2} warm_min_ms={d:.2}\nscores_hash={x}\nscores:", .{ input.image_documents.len, tokens, times.items[0], warm[warm.len / 2], warm[0], hasher.final() });
     for (scores) |score| std.debug.print(" {d:.6}", .{score});
     std.debug.print("\n", .{});
 }

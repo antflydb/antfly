@@ -96,13 +96,13 @@ def server(args, label, evidence):
         "--max-concurrent-requests",
         str(capacity),
         "--host-budget-mb",
-        "8192",
+        str(getattr(args, "host_budget_mb", 8192)),
         "--backend-budget-mb",
-        "18432",
+        str(getattr(args, "backend_budget_mb", 18432)),
         "--combined-budget-mb",
-        "26624",
+        str(getattr(args, "combined_budget_mb", 26624)),
         "--kv-budget-mb",
-        "4096",
+        str(getattr(args, "kv_budget_mb", 4096)),
         "--scratch-budget-mb",
         "6144",
     ]
@@ -559,6 +559,20 @@ def main():
         help="resume --checkpoint exported by the run in --reference-output",
     )
     parser.add_argument("--reference-output", type=Path)
+    parser.add_argument(
+        "--host-budget-mb",
+        type=int,
+        default=8192,
+        help="CUDA server host budget (26B-A4B needs about 15 GB of host residency)",
+    )
+    parser.add_argument(
+        "--backend-budget-mb",
+        type=int,
+        default=18432,
+        help="CUDA server device budget (26B-A4B needs about 25 GB)",
+    )
+    parser.add_argument("--combined-budget-mb", type=int, default=26624)
+    parser.add_argument("--kv-budget-mb", type=int, default=4096)
     args = parser.parse_args()
     if args.import_only and args.reference_output is None:
         parser.error("--import-only requires --reference-output")

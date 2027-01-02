@@ -19,6 +19,9 @@
 //! `--repeat N` runs the command N times. `--image`, `--audio` and `--video`
 //! PATH attach media to the prompt.
 //! `--prefill-chunk-size N` caps prompt chunks at N rows.
+//! `--host-budget-mb`, `--backend-budget-mb`, `--combined-budget-mb`,
+//! `--kv-budget-mb` and `--scratch-budget-mb` N set the request's memory
+//! budget, as on `antfly inference generate`.
 //! Speculative decoding takes `--draft-model <dir>` (`--speculative-k N`,
 //! `--speculation-policy auto|force|off`, and the measurement flags
 //! `--speculation-plain-first`, `--speculation-unpipelined` and
@@ -58,6 +61,9 @@ const Options = struct {
     f32_activations: bool = false,
     /// `--cache-dtype NAME`: the KV cache storage type.
     cache_dtype: ?[]const u8 = null,
+    /// Budget flags (`--*-budget-mb N`) with their values, in order.
+    budgets: [10][]const u8 = undefined,
+    budget_count: usize = 0,
     /// `--image`, `--audio` and `--video` flags with their paths, in order.
     media: [16][]const u8 = undefined,
     media_count: usize = 0,
@@ -99,6 +105,14 @@ const Options = struct {
                 result.media[result.media_count] = arg;
                 result.media[result.media_count + 1] = args[i];
                 result.media_count += 2;
+            } else if (isBudgetFlag(arg)) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgument;
+                _ = try std.fmt.parseInt(usize, args[i], 10);
+                if (result.budget_count + 2 > result.budgets.len) return error.TooManyArguments;
+                result.budgets[result.budget_count] = arg;
+                result.budgets[result.budget_count + 1] = args[i];
+                result.budget_count += 2;
             } else if (std.mem.eql(u8, arg, "--prefill-logits-f32le")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgument;
@@ -133,6 +147,13 @@ const Options = struct {
         return result;
     }
 };
+
+fn isBudgetFlag(arg: []const u8) bool {
+    for ([_][]const u8{ "--host-budget-mb", "--backend-budget-mb", "--combined-budget-mb", "--kv-budget-mb", "--scratch-budget-mb" }) |flag| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+    }
+    return false;
+}
 
 pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
     const opts = try Options.parse(args.rest);
@@ -173,6 +194,7 @@ fn servedArguments(
     try argv.appendSlice(allocator, &.{ "--backend", if (common.backend == .wasm) "webgpu" else @tagName(common.backend) });
     try argv.appendSlice(allocator, &.{ "--max-tokens", try std.fmt.bufPrint(&number_buffers[0], "{d}", .{common.max_tokens}) });
     try argv.appendSlice(allocator, opts.media[0..opts.media_count]);
+    try argv.appendSlice(allocator, opts.budgets[0..opts.budget_count]);
     try argv.appendSlice(allocator, &.{ "--print-timing", "--print-finish-reason", "--print-token-count" });
     if (common.raw) try argv.append(allocator, "--no-chat-template");
     if (opts.raw_prompt) try argv.append(allocator, "--raw-prompt");

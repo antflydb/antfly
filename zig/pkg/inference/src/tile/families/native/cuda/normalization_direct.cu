@@ -83,3 +83,38 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
         output[base + i] = __fdiv_rn(expf(row[i] - maximum), sum);
     }
 }
+// native-program:entry antfly_row_softmax_bf16_vec4_block1024_bf16
+// The same row softmax over BF16 rows held as BF16 (the sampler's
+// conditioning rows), publishing each probability's BF16 rounding: every
+// lane reads the same values in the same order as the F32 entry over those
+// rows, so the results are that entry's probabilities rounded to BF16 as
+// the BF16 projection's operand packing rounds them, with half the bytes
+// read and a quarter of the bytes written.
+extern "C" __global__ void antfly_row_softmax_bf16_vec4_block1024_bf16(
+    unsigned short* output, const unsigned short* input, unsigned width
+) {
+    __shared__ float partials[32];
+    const size_t base = (size_t)blockIdx.x * width;
+    const uint2* row4 = reinterpret_cast<const uint2*>(input + base);
+    const unsigned short* row = input + base;
+    float maximum = -3.40282346638528859812e+38f;
+    for (unsigned offset = threadIdx.x; offset * 4 < width; offset += blockDim.x) {
+        const uint2 packed = row4[offset];
+        const float values[4] = {__uint_as_float(packed.x << 16), __uint_as_float(packed.x & 0xffff0000u), __uint_as_float(packed.y << 16), __uint_as_float(packed.y & 0xffff0000u)};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) maximum = antfly_training_softmax_accumulate<0>(maximum, values[j], 0.0f);
+    }
+    maximum = antfly_training_softmax_block_reduce<true>(maximum, partials);
+    float sum = 0.0f;
+    for (unsigned offset = threadIdx.x; offset * 4 < width; offset += blockDim.x) {
+        const uint2 packed = row4[offset];
+        const float values[4] = {__uint_as_float(packed.x << 16), __uint_as_float(packed.x & 0xffff0000u), __uint_as_float(packed.y << 16), __uint_as_float(packed.y & 0xffff0000u)};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) sum = antfly_training_softmax_accumulate<1>(sum, values[j], maximum);
+    }
+    sum = antfly_training_softmax_block_reduce<false>(sum, partials);
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        const float probability = __fdiv_rn(expf(__uint_as_float((unsigned)row[i] << 16) - maximum), sum);
+        output[base + i] = __bfloat16_as_ushort(__float2bfloat16_rn(probability));
+    }
+}

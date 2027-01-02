@@ -395,6 +395,28 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     defer beta.deinit();
     var a = try self.ownedDeviceMetalTensorFromCt(request.a);
     defer a.deinit();
+    const separate_state = recurrent_in.deviceHandle() != recurrent_state.deviceHandle() or recurrent_in.deviceByteOffset() != recurrent_state.deviceByteOffset();
+    if (request.rows == 1 and separate_state) {
+        // One token: the parallel step reads the input slot and writes the
+        // output slot, so the output slot needs no copy of the state first.
+        var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, value_width * 4, .private, &.{ 1, @intCast(value_width) });
+        errdefer output.deinit();
+        conv_out.invalidateHostMirror();
+        recurrent_state.invalidateHostMirror();
+        const tensors = [_]?*const MetalTensor{ &mixed, &weights[0], &beta, &a, &weights[1], &weights[2], conv_in, conv_out, recurrent_state, null, null, null, &z, &weights[3], &output };
+        var handles: [15]?*anyopaque = @splat(null);
+        var offsets: [15]usize = @splat(0);
+        for (tensors, &handles, &offsets) |maybe, *handle, *offset| {
+            const tensor = maybe orelse continue;
+            if (!tensor.isDevice() or tensor.dtype != .f32) return error.UnsupportedTensorType;
+            handle.* = tensor.deviceHandle();
+            offset.* = tensor.deviceByteOffset();
+        }
+        const rc = metal_runtime_mod.antfly_metal_decode_runtime_qwen35_step_from_device(raw, &handles, &offsets, recurrent_in.deviceHandle(), recurrent_in.deviceByteOffset(), request.key_heads, request.value_heads);
+        if (rc < 0) return error.Qwen35MetalCoreFailed;
+        if (rc == 1) return try self.ctFromOwnedMetalTensor(output);
+        output.deinit();
+    }
     const gate_offset = request.rows * channels * @sizeOf(f32);
     const gate_width = std.mem.alignForward(usize, request.value_heads * 2, 4);
     const core_offset = gate_offset + request.rows * gate_width * @sizeOf(f32);
@@ -486,22 +508,37 @@ test "LightOnOCR3 shared side weights retain immutable identities and bounded de
 test "Metal gated delta step ping-pongs caller state and matches native" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
-    try checkStepAgainstNative(1, 2, .grouped, .silu);
+    try checkStepAgainstNative(1, 2, .grouped, .silu, false);
+}
+
+test "Metal gated delta one-token step reads its input slot directly when the parallel step serves" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    // LightOnOCR-3's geometry (16 key and 16 value heads) with its step
+    // kernels enabled: the one-token steps take the parallel step that reads
+    // the input slot and writes the output slot, with no copy between them.
+    try checkStepAgainstNative(16, 16, .grouped, .silu, true);
 }
 
 test "Metal generated gated delta step takes tiled heads and a sigmoid gate" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
-    try checkStepAgainstNative(2, 4, .tiled, .sigmoid);
-    try checkStepAgainstNative(2, 4, .grouped, .sigmoid);
+    try checkStepAgainstNative(2, 4, .tiled, .sigmoid, false);
+    try checkStepAgainstNative(2, 4, .grouped, .sigmoid, false);
 }
 
-fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.GatedDeltaStepRequest.HeadMap, gate: ops.GatedDeltaStepRequest.Gate) !void {
+fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.GatedDeltaStepRequest.HeadMap, gate: ops.GatedDeltaStepRequest.Gate, parallel_step: bool) !void {
     const allocator = std.testing.allocator;
     var store = testMetalWeightStoreInit(allocator);
     defer store.lazy_weights.deinit(allocator);
     var compute = try MetalCompute.init(allocator, &store, null);
     defer compute.deinit();
+    if (parallel_step) {
+        const raw = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+        compute.lightonocr3_projections = true;
+        metal_runtime_mod.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, 1);
+        metal_runtime_mod.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, 1);
+    }
     // The step writes its state in place, so the state must be device storage.
     compute.upload_f32_inputs = true;
     const cb = compute.computeBackend();

@@ -466,8 +466,7 @@ pub const Report = struct { loss: f32, ce: f32, policy: f32, reward: f32, optimi
 /// Metal, rather than a submit-and-wait per node, then synchronize once.
 /// ANTFLY_LAYA_TRAIN_UNFRAMED restores per-node submission.
 pub fn executeFramed(a: std.mem.Allocator, graph: *const ml.Graph, cb: *const ops.ComputeBackend, runtime_inputs: []const interpreter.RuntimeInput) !interpreter.ExecutionResult {
-    const framed = cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame() and
-        !@import("antfly_platform").env.getenvBool("ANTFLY_LAYA_TRAIN_UNFRAMED") and try cb.decoderRuntimeBeginFrame();
+    const framed = try beginOwnFrame(cb);
     errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
     const result = try interpreter.execute(a, graph, cb, .{ .runtime_inputs = runtime_inputs, .strict_integer_constants = true });
     if (framed) cb.decoderRuntimeSubmitAndWaitFrame() catch |err| {
@@ -477,6 +476,14 @@ pub fn executeFramed(a: std.mem.Allocator, graph: *const ml.Graph, cb: *const op
     };
     return result;
 }
+
+/// A frame of the step's own on Metal. A plan frames its segments itself,
+/// so a planned step opens none (the plan would not see it).
+fn beginOwnFrame(cb: *const ops.ComputeBackend) !bool {
+    return cb.kind() == .metal and PlanCompute.fromBackend(cb) == null and !cb.decoderRuntimeHasActiveFrame() and
+        !@import("antfly_platform").env.getenvBool("ANTFLY_LAYA_TRAIN_UNFRAMED") and try cb.decoderRuntimeBeginFrame();
+}
+const PlanCompute = @import("../../plan/compute.zig").PlanCompute;
 
 /// Runs the gradient graph once. Its forward nodes compute the logits; at the
 /// first backward node the frame is drained, the host loss produces the
@@ -504,15 +511,34 @@ const LossInput = struct {
         for (noise) |*value| value.* = self.prng.random().floatNorm(f32);
         self.loss = try objective.evaluate(self.a, self.loss_cfg, self.decision_rows, self.layout.options, logits, noise);
         const cotangent = try floatInput(self.cb, self.loss.?.gradient, &.{ @intCast(self.layout.questions), @intCast(self.layout.options) });
-        self.framed = !@import("antfly_platform").env.getenvBool("ANTFLY_LAYA_TRAIN_UNFRAMED") and self.cb.kind() == .metal and
-            (self.cb.decoderRuntimeBeginFrame() catch false);
+        self.framed = beginOwnFrame(self.cb) catch false;
         return cotangent;
     }
 };
 
 /// A whole forward/backward pair uses the same immutable weights and dropout
 /// masks. The trainer publishes an update only after the binding is released.
+/// On a planned trainer the step is one forward of its plan.
 pub fn step(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer, cfg: modern.Config, examples: []const Example, loss_cfg: objective.Config, seed_value: u64) !Report {
+    const plan = PlanCompute.fromBackend(trainer.owner.compute_backend) orelse return stepOn(a, program, trainer, cfg, examples, loss_cfg, seed_value);
+    plan.beginHostInputs(planKey(0x6c61796173746570, examples, cfg));
+    const report = stepOn(a, program, trainer, cfg, examples, loss_cfg, seed_value) catch |err| {
+        plan.abandon();
+        return err;
+    };
+    try plan.end();
+    return report;
+}
+
+/// A plan key for a batch: its bucketed layout fixes the calls' shapes.
+fn planKey(tag: u64, examples: []const Example, cfg: modern.Config) u64 {
+    var hasher = std.hash.Wyhash.init(tag);
+    const l = bucketedLayout(examples, cfg) catch return tag;
+    hasher.update(std.mem.asBytes(&l));
+    return hasher.final();
+}
+
+fn stepOn(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer, cfg: modern.Config, examples: []const Example, loss_cfg: objective.Config, seed_value: u64) !Report {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -533,8 +559,7 @@ pub fn step(a: std.mem.Allocator, program: *Program, trainer: *controller.Traine
         .decision_rows = try rows(scratch, examples),
         .layout = try bucketedLayout(examples, cfg),
         .prng = &prng,
-        .framed = cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame() and
-            !@import("antfly_platform").env.getenvBool("ANTFLY_LAYA_TRAIN_UNFRAMED") and try cb.decoderRuntimeBeginFrame(),
+        .framed = try beginOwnFrame(cb),
     };
     defer if (pending.loss) |loss| loss.deinit(a);
     errdefer if (pending.framed) cb.decoderRuntimeCancelFrame() catch {};
@@ -559,7 +584,7 @@ pub fn step(a: std.mem.Allocator, program: *Program, trainer: *controller.Traine
     // not invalidate these outputs. No optimizer mutation occurs with a tape live.
     binding.deinit();
     bound = false;
-    const outcome = if (trainer.execution == .native) blk: {
+    const outcome = if (!trainer.execution.isResident()) blk: {
         const gradients = try scratch.alloc(controller.Gradient, program.wrt.len);
         for (program.wrt, backward.outputs[0..program.wrt.len], gradients) |id, output, *gradient| gradient.* = .{ .name = program.graph.parameterName(program.graph.node(id)), .values = try cb.toFloat32(output, scratch) };
         break :blk try trainer.submit(trainer.identity(), loss.loss, gradients, null);
@@ -592,6 +617,20 @@ pub fn step(a: std.mem.Allocator, program: *Program, trainer: *controller.Traine
 }
 
 pub fn predict(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer, cfg: modern.Config, examples: []const Example) ![]f32 {
+    const plan = PlanCompute.fromBackend(trainer.owner.compute_backend) orelse return predictOn(a, program, trainer, cfg, examples);
+    plan.beginHostInputs(planKey(0x6c617961707264, examples, cfg));
+    const logits = predictOn(a, program, trainer, cfg, examples) catch |err| {
+        plan.abandon();
+        return err;
+    };
+    plan.end() catch |err| {
+        a.free(logits);
+        return err;
+    };
+    return logits;
+}
+
+fn predictOn(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer, cfg: modern.Config, examples: []const Example) ![]f32 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();

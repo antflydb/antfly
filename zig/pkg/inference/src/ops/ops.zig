@@ -283,6 +283,10 @@ pub const BackendTraits = struct {
     /// A 1x1 convolution is faster as a linear over channel-last rows than
     /// through `conv2d`.
     pointwise_conv_as_linear: bool = false,
+    /// A relative-attention query with its content and position biases is
+    /// cheaper as one `linearPair` (one weight twice, the biases as the
+    /// pair's) than as a projection and two broadcast row adds.
+    biased_query_pair: bool = false,
     /// The most rows one dense projection serves; a longer input projects
     /// in chunks of this many rows. 0 is unbounded. Metal's resident
     /// projections are qualified to 16,384 rows.
@@ -292,7 +296,7 @@ pub const BackendTraits = struct {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true },
             .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
-            .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
+            .cuda => .{ .biased_query_pair = true, .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},
@@ -411,6 +415,8 @@ pub const Bf16SourceLinear = struct {
 /// Softmax over each row of a `[rows, width]` F32 matrix whose rows are too
 /// wide for one ordinary row reduction (a vocabulary). The backend keeps its
 /// own wide-row schedule; null declines and the caller keeps `primSoftmax`.
+/// A backend that keeps BF16 tensors (CUDA) takes BF16 rows too and returns
+/// BF16 probabilities: the F32 rows' probabilities rounded to BF16.
 pub const WideRowSoftmaxRequest = struct {
     input: CT,
     width: usize,
@@ -577,6 +583,19 @@ pub const RmsNormTripleResult = struct {
     third: CT,
 };
 
+/// `rmsNormTriple` for results that feed projections: `third_scale`
+/// multiplies the third result after its weight (one rounding, as
+/// `multiplyScalar` would), and the results marked in `projection_input`
+/// keep their BF16 roundings beside them (`rmsNormProjectionInput`).
+pub const RmsNormTripleRequest = struct {
+    input: CT,
+    weights: [3]CT,
+    dim: usize,
+    eps: f32,
+    third_scale: ?f32 = null,
+    projection_input: [3]bool = .{ false, false, false },
+};
+
 /// Exact NCHW transposed-convolution request. Weights use the ONNX layout
 /// [in_channels, out_channels / groups, kernel...]. Only the first
 /// `num_spatial` entries of each spatial array are used.
@@ -635,6 +654,29 @@ test "transposed convolution dimensions reject arithmetic overflow" {
     try std.testing.expectEqual(@as(?usize, null), convTransposeOutputDim(maximum, maximum, maximum, .{ 0, 0 }, maximum, 0));
 }
 
+/// Scalar clip bounds, each side optional.
+pub const ScalarBounds = struct {
+    min: ?f32 = null,
+    max: ?f32 = null,
+
+    pub fn any(self: ScalarBounds) bool {
+        return self.min != null or self.max != null;
+    }
+};
+
+/// `clip(activation(clip(gate, gate_bounds)) * clip(up, up_bounds),
+/// output_bounds)`, elementwise over equal-shaped F32 rows. Each clip is
+/// `min(max(x, lo), hi)` for the sides present, as a separate clip pass
+/// computes it.
+pub const ActivationMultiplyBoundedRequest = struct {
+    gate: CT,
+    up: CT,
+    activation: DecoderRuntimeActivationKind,
+    gate_bounds: ScalarBounds = .{},
+    up_bounds: ScalarBounds = .{},
+    output_bounds: ScalarBounds = .{},
+};
+
 /// Gemma 4's parallel FFN epilogue normalizes the shared and routed branches,
 /// adds them, normalizes the sum, then adds the attention residual. Backends
 /// may execute the full chain without materializing its four intermediates.
@@ -647,6 +689,14 @@ pub const ParallelFfnPostResidualRequest = struct {
     residual: CT,
     dim: usize,
     eps: f32,
+    /// The layer's output scale, one F32 multiplying the result (the
+    /// `parallel-ffn-post-residual-scale` rewrite sets it). A backend that
+    /// does not apply it declines the request.
+    output_scale: ?CT = null,
+    /// Publish each result rounded to a BF16 value (in F32 storage), as
+    /// `tryRoundBf16F32` of the result would. A backend that does not
+    /// round declines the request.
+    round_bf16: bool = false,
 };
 
 /// The multi-stream hyper-connection read: normalize each of `streams`
@@ -1799,6 +1849,16 @@ pub const LogScaledHeadNormRequest = struct {
     /// The lane of a batched decode step whose `position` this is
     /// (`PlanCompute.beginStepLanes`); 0 outside one.
     lane: u2 = 0,
+    /// A second plane over the same rows, heads, position and scaling,
+    /// `second_dim` wide with its own gamma and clip, normalized in the same
+    /// launch where the backend has a pair program (each plane's bits are
+    /// those of its own call). Its outputs follow the first plane's:
+    /// `[rows * heads * dim]` then `[rows * heads * second_dim]`. A backend
+    /// without a pair program declines.
+    second_input: ?CT = null,
+    second_gamma: ?CT = null,
+    second_dim: u32 = 0,
+    second_clip: f32 = 0,
 };
 
 /// `out[i] = rms_norm(table[ids[i]]) * gamma` over BF16 rows of `width`
@@ -2404,7 +2464,6 @@ pub const EmbeddingRotarySpec = struct {
         return try std.math.mul(usize, try std.math.add(usize, self.x, self.y), self.dim / (if (self.vision) @as(u32, 4) else 2) * 2);
     }
 };
-pub const VisionWorkspaceSpec = struct { rows: usize, hidden: usize, intermediate: usize };
 pub const RelativeScoreSoftmax = struct {
     probabilities: CT,
     /// Per head and query row, log of the unnormalized probability mass.
@@ -2428,7 +2487,7 @@ pub const RelativeScoreRows = struct {
     relative_width: u32,
     rows: u32,
 
-    fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
+    pub fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
         const q = std.math.cast(u32, queries) orelse return null;
         const k = std.math.cast(u32, keys) orelse return null;
         const h = std.math.cast(u32, heads) orelse return null;
@@ -2771,25 +2830,10 @@ pub const NativeQuantTimingStats = struct {
     metal_runtime_deberta_encoder_layer_attempts: u64 = 0,
     metal_runtime_deberta_encoder_layer_successes: u64 = 0,
     metal_runtime_deberta_encoder_layer_fallbacks: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_attempts: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_successes: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_fallbacks: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_nanos: u128 = 0,
     metal_runtime_nomic_bert_borrowed_f32_weight_hits: u64 = 0,
     metal_runtime_nomic_bert_pool_normalize_attempts: u64 = 0,
     metal_runtime_nomic_bert_pool_normalize_successes: u64 = 0,
     metal_runtime_nomic_bert_pool_normalize_failures: u64 = 0,
-    metal_runtime_nomic_bert_qkv_rope_calls: u64 = 0,
-    metal_runtime_nomic_bert_rope_pair_calls: u64 = 0,
-    metal_runtime_nomic_bert_rope_pair_fallbacks: u64 = 0,
-    metal_runtime_nomic_bert_sdpa_q8_calls: u64 = 0,
-    metal_runtime_nomic_bert_attention_calls: u64 = 0,
-    metal_runtime_nomic_bert_attention_post_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_pair_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_activation_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_output_norm_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_fused_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_fused_failures: u64 = 0,
     metal_runtime_deberta_relative_qk_pair_calls: u64 = 0,
     metal_runtime_deberta_relative_qk_pair_fallbacks: u64 = 0,
     metal_runtime_dense_qkv_packed_calls: u64 = 0,
@@ -3239,8 +3283,6 @@ pub const DebertaEncoderLayerSpec = backend_contracts.DebertaEncoderLayerSpec;
 pub const DebertaRelativeEmbeddingRequest = backend_contracts.DebertaRelativeEmbeddingRequest;
 pub const DebertaEncoderFramePlanRequest = backend_contracts.DebertaEncoderFramePlanRequest;
 pub const DebertaEncoderLayerRequest = backend_contracts.DebertaEncoderLayerRequest;
-pub const NomicBertEncoderLayerSpec = backend_contracts.NomicBertEncoderLayerSpec;
-pub const NomicBertEncoderLayerRequest = backend_contracts.NomicBertEncoderLayerRequest;
 pub const MaskedMeanNormalizeRequest = backend_contracts.MaskedMeanNormalizeRequest;
 pub const NomicBertPoolNormalizeRequest = MaskedMeanNormalizeRequest;
 
@@ -3367,13 +3409,6 @@ pub const AudioStorageScope = struct {
     }
 };
 
-pub const AudioScratchBoundary = struct {
-    storage: *AudioStorageScope,
-    owns_active_frame: bool = false,
-    context: ?*anyopaque = null,
-    quiesce: ?*const fn (*anyopaque) anyerror!void = null,
-};
-
 pub const EmbeddingStageControl = struct {
     ptr: *anyopaque,
     pause_fn: *const fn (*anyopaque) anyerror!void,
@@ -3392,8 +3427,6 @@ pub const EmbeddingStageControl = struct {
     video_consumer_fn: ?*const fn (*anyopaque, *const ComputeBackend) anyerror!EmbeddingCacheScope = null,
     image_cache_fn: ?*const fn (*anyopaque, *const ComputeBackend, EmbeddingImageCacheRequest, []const *CT) anyerror!EmbeddingCacheScope = null,
     vision_cache_fn: ?*const fn (*anyopaque, *const ComputeBackend, EmbeddingVisionCacheRequest, []const *CT) anyerror!EmbeddingCacheScope = null,
-    audio_scratch_fn: ?*const fn (*anyopaque, *const ComputeBackend, []const u64, []const CT, AudioScratchBoundary) anyerror!bool = null,
-    audio_cache_fn: ?*const fn (*anyopaque, *const ComputeBackend, @import("../execution/audio_schedule.zig").AudioRecipe, []const *CT) anyerror!EmbeddingCacheScope = null,
     /// A fenced ready-work boundary may keep its provider when uncontended.
     yield_ready_fn: ?*const fn (*anyopaque) anyerror!void = null,
     /// Marks the actual synchronous cuvid consumer boundary. Only a scope
@@ -3418,10 +3451,6 @@ pub const EmbeddingStageControl = struct {
     pub fn imageCache(self: *const @This(), cb: *const ComputeBackend, request: EmbeddingImageCacheRequest, live_inputs: []const *CT) !EmbeddingCacheScope {
         const run = self.image_cache_fn orelse return .{};
         return run(self.ptr, cb, request, live_inputs);
-    }
-    pub fn audioCache(self: *const @This(), cb: *const ComputeBackend, recipe: @import("../execution/audio_schedule.zig").AudioRecipe, live_inputs: []const *CT) !EmbeddingCacheScope {
-        const run = self.audio_cache_fn orelse return .{};
-        return run(self.ptr, cb, recipe, live_inputs);
     }
     pub fn visionCache(self: *const @This(), cb: *const ComputeBackend, request: EmbeddingVisionCacheRequest, live_inputs: []const *CT) !EmbeddingCacheScope {
         const run = self.vision_cache_fn orelse return .{};
@@ -3729,17 +3758,6 @@ pub const ComputeBackend = struct {
         return op(self.ptr, tensor, axis, exclusive, reverse);
     }
 
-    /// Bind an admitted vision workspace for this invocation, or clear its binding.
-    pub fn setVisionWorkspace(self: *const ComputeBackend, spec: ?VisionWorkspaceSpec) !bool {
-        const set = self.vtable.regions.vision.setWorkspace orelse return false;
-        return set(self.ptr, spec);
-    }
-
-    pub fn requireVisionWorkspace(self: *const ComputeBackend, required: bool) bool {
-        const set = self.vtable.regions.vision.requireWorkspace orelse return false;
-        return set(self.ptr, required);
-    }
-
     /// Publish an eager BF16 storage boundary while retaining an F32 physical
     /// representation for a following source operation. The input is borrowed;
     /// a selected backend returns a new owning tensor and never mutates it.
@@ -3888,7 +3906,6 @@ pub const ComputeBackend = struct {
         plan_segment: PlanSegmentRegion = .{},
         window_attention: WindowAttentionRegion = .{},
         action_scoring: ActionScoringRegion = .{},
-        sequence_encoder: SequenceEncoderRegion = .{},
         speculative: SpeculativeRegion = .{},
         vision: VisionRegion = .{},
         token_selection: TokenSelectionRegion = .{},
@@ -4322,38 +4339,9 @@ pub const ComputeBackend = struct {
         packedLocalRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
     };
 
-    /// Admission, cancellation and publication for composite audio execution.
-    pub const GroupedAudioGeometry = struct {
-        recipe: *const @import("../execution/audio_schedule.zig").AudioRecipe,
-        segments: []const usize,
-        rows: usize,
-    };
-
-    pub const AudioWorkspaceDeclaration = @import("../execution/audio_schedule.zig").WorkspaceDeclaration;
-
-    pub const AudioDispatch = struct {
-        cleanup: @import("../execution/cleanup_context.zig").Context = .{},
-        control: ?InferenceExecutionControl = null,
-        defer_arena: bool = false,
-        geometry: ?GroupedAudioGeometry = null,
-        workspace: ?AudioWorkspaceDeclaration = null,
-    };
-
-    pub const AudioWorkspaceChoice = union(enum) {
-        compile,
-        observe,
-        declared: AudioWorkspaceDeclaration,
-    };
-
     pub const AudioExecutionRegion = struct {
-        workspaceChoice: ?*const fn (ctx: *anyopaque, recipe: @import("../execution/audio_schedule.zig").AudioRecipe) anyerror!AudioWorkspaceChoice = null,
-        /// Exact pre-submission scratch bytes, or null for an unsupported schedule.
-        workspaceBytes: ?*const fn (ctx: *anyopaque, physical: @import("../execution/grouped_audio_block.zig").Physical) anyerror!?usize = null,
         setControl: ?*const fn (ctx: *anyopaque, control: ?InferenceExecutionControl) ?InferenceExecutionControl = null,
         storage: ?*const fn (ctx: *anyopaque, begin: bool) anyerror!bool = null,
-        /// run submits work synchronously. Input handles are borrowed for the
-        /// callback and its returned output must own an independent handle.
-        execute: ?*const fn (ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: AudioDispatch) anyerror!?CT = null,
     };
 
     pub const TokenSelectionRegion = struct {
@@ -4362,15 +4350,8 @@ pub const ComputeBackend = struct {
     };
 
     pub const VisionRegion = struct {
-        setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
-        requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
         tryUnmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
-        /// Complete official EmbeddingGemma2 HF vision encoder. The input and
-        /// output are token-major F32 `[sequence, 768]`. A backend may decline
-        /// before queueing work; errors after submission must propagate.
-        encoderTower: ?*const fn (ctx: *anyopaque, input: CT, sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT = null,
         sourceGeometry: ?*const fn (ctx: *anyopaque) SourceVisionGeometry = null,
-        sourceEncoderTower: ?*const fn (ctx: *anyopaque, input: CT, sequence: usize, source_sequence: usize, grid_x: usize, grid_y: usize, batch: usize, control: ?InferenceExecutionControl) anyerror!?CT = null,
         /// Exact Pillow RGB8 resize and official 16x16 patch packing. Returns
         /// F32 `[patch_count, 768]` scaled pixels; decline before queueing work.
         imagePatches: ?*const fn (ctx: *anyopaque, rgb: []const u8, width: u32, height: u32, stride: usize, target_width: u32, target_height: u32) anyerror!?CT = null,
@@ -4388,13 +4369,6 @@ pub const ComputeBackend = struct {
         /// hidden-to-LM-head argmax with draft comparison and commit metadata;
         /// callers fall back to the portable verifier when unsupported.
         verifyCommit: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpVerifyCommitRequest) anyerror!?Gemma4MtpVerifyCommitResult = null,
-    };
-
-    pub const SequenceEncoderRegion = struct {
-        /// Execute one NomicBERT encoder layer from a previously prepared
-        /// backend-owned slot layout. Backends return null when the shape/path
-        /// should use the ordinary eager attention + SwiGLU sequence.
-        rotaryLayer: ?*const fn (ctx: *anyopaque, request: *const NomicBertEncoderLayerRequest) anyerror!?CT = null,
     };
 
     pub const ActionScoringRegion = struct {
@@ -4577,6 +4551,21 @@ pub const ComputeBackend = struct {
         linearSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
         /// `(x · wᵀ + bias) * scale` in one operation.
         linearScaled: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) anyerror!?CT = null,
+        /// `linear` (or `linearNoBias` with a null bias) in full F32
+        /// arithmetic: F32 operands and products with F32 accumulation,
+        /// whatever reduced-precision policy the backend applies to its other
+        /// projections (TF32 or half precision tensor cores). Null declines: the
+        /// backend has no such policy, so `linear` is already F32.
+        linearStrictF32: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// A `kernel` x `kernel` convolution with stride `stride` and padding
+        /// `padding` of a one-channel NCHW image `[1, 1, height, width]` into
+        /// `channels` planes (with `dense_bias`), ReLU, then a depthwise
+        /// convolution of each plane with the same kernel, stride and padding
+        /// (with `depthwise_bias`): `[1, channels, out_h, out_w]` of the
+        /// depthwise stage, without the intermediate planes. The same products
+        /// as `conv2d`, `relu`, `conv2d` with `groups = channels`, summed in
+        /// the same order. Null declines.
+        convReluDepthwise2d: ?*const fn (ctx: *anyopaque, input: CT, dense_weight: CT, dense_bias: CT, depthwise_weight: CT, depthwise_bias: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) anyerror!?CT = null,
 
         /// Y = X @ W^T + bias + residual. Backends may fuse projection,
         /// bias, and residual add; callers fall back to linear + add.
@@ -4623,9 +4612,6 @@ pub const ComputeBackend = struct {
         rmsNormClamped: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, params: NormClampParams) anyerror!?CT = null,
         clippedLinear: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, params: ClippedLinearParams) anyerror!?CT = null,
         embeddingRotaryPrepare: ?*const fn (ctx: *anyopaque, spec: EmbeddingRotarySpec) anyerror!void = null,
-        embeddingVisionNorm: ?*const fn (ctx: *anyopaque, input: CT, residual: ?CT, eps: f32, slot: usize) anyerror!?CT = null,
-        embeddingVisionQKV: ?*const fn (ctx: *anyopaque, input: CT, layer: usize, params: VisionNormRopeParams) anyerror!?SplitLastDim3Result = null,
-        embeddingVisionFFN: ?*const fn (ctx: *anyopaque, input: CT, layer: usize) anyerror!?CT = null,
         embeddingCompactVisibility: ?*const fn (ctx: *anyopaque, mask: []const i64, batch: usize, seq: usize, window: u32) anyerror!?EmbeddingCompactVisibility = null,
         embeddingModelVisibility: ?*const fn (ctx: *anyopaque, mask: []const i64, batch: usize, seq: usize, window: u32) anyerror!?EmbeddingModelVisibility = null,
         embeddingWorkspacePrepare: ?*const fn (ctx: *anyopaque, spec: EmbeddingWorkspaceSpec) anyerror!void = null,
@@ -4642,9 +4628,6 @@ pub const ComputeBackend = struct {
         embeddingModelWeight: ?*const fn (ctx: *anyopaque, layer: usize, kind: EmbeddingModelWeight) ?CT = null,
         embeddingModelScalar: ?*const fn (ctx: *anyopaque, layer: usize) ?f32 = null,
         embeddingModelLinear: ?*const fn (ctx: *anyopaque, layer: usize, kind: EmbeddingModelProjection, input: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
-        audioNodeInto: ?*const fn (ctx: *anyopaque, node: *const anyopaque, values: []const ?CT, output: CT) anyerror!bool = null,
-        audioPreparedLinear: ?*const fn (ctx: *anyopaque, request: *const AudioPreparedLinearRequest) anyerror!?CT = null,
-        audioArenaView: ?*const fn (ctx: *anyopaque, arena: CT, offset: usize, bytes: usize, shape: [2]i32) anyerror!CT = null,
         audioPad: ?*const fn (ctx: *anyopaque, input: CT, p: AudioPadParams) anyerror!?CT = null,
         audioLogMelEnabled: ?*const fn (ctx: *anyopaque) bool = null,
         audioLogMel: ?*const fn (ctx: *anyopaque, pcm: CT, plan: CT, mask: CT, frames: usize, hop: usize, floor: f32) anyerror!?CT = null,
@@ -4694,6 +4677,10 @@ pub const ComputeBackend = struct {
         embeddingPerLayerInput: ?*const fn (ctx: *anyopaque, layer: usize, hidden: CT, embeddings: CT, params: EmbeddingPerLayerParams) anyerror!?CT = null,
         packedGeluMultiply: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT = null,
         activationMultiply: ?*const fn (ctx: *anyopaque, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+        /// `clip(activation(clip(gate)) * clip(up))` with scalar bounds per
+        /// operand and on the product (a clipped gated FFN's gate and up
+        /// output clips and its down projection's input clip) in one pass.
+        activationMultiplyBounded: ?*const fn (ctx: *anyopaque, request: *const ActivationMultiplyBoundedRequest) anyerror!?CT = null,
 
         /// Y = activation(gate) * sliceLastDim(source, start, stop).
         /// Backends may fuse Gemma4 per-layer input conditioning without
@@ -4762,6 +4749,17 @@ pub const ComputeBackend = struct {
         rmsNormHeadsRope: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, rows: usize, total_dim: usize, head_dim: usize, rope_dim: usize, eps: f32, theta: f32, freq_scale: f32, position_offset: usize, seq_len: usize, consecutive_pairs: bool, scale: f32) anyerror!?CT = null,
         /// One token's Q, K and V head norms in one entry (`QkvHeadsNormRopeRequest`).
         rmsNormQkvHeadsRope: ?*const fn (ctx: *anyopaque, request: *const QkvHeadsNormRopeRequest) anyerror!?LinearNoBiasTripleResult = null,
+
+        /// `rmsNorm` whose result feeds BF16 projections: the backend may
+        /// keep the result's BF16 roundings beside it, written by the norm,
+        /// so the projections that read it stage nothing. The F32 result is
+        /// `rmsNorm`'s; null where the backend keeps no such copy.
+        rmsNormProjectionInput: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT = null,
+
+        /// `RmsNormTripleRequest`: three norms of one row sharing its
+        /// denominator, with the third's scale and BF16 projection copies;
+        /// each result the separate ops' bits. Null declines.
+        rmsNormTripleProjection: ?*const fn (ctx: *anyopaque, request: *const RmsNormTripleRequest) anyerror!?RmsNormTripleResult = null,
 
         /// Applies three RMSNorm weights to the same input. Backends may share
         /// the denominator reduction used by parallel FFN/router branches.
@@ -5005,6 +5003,18 @@ pub const ComputeBackend = struct {
         /// The same without the write: row b of `q` attends over the first
         /// `lengths[b]` rows of its caches.
         cacheAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// Decode rows of several sequences, each attending as a one-row
+        /// `crossAttention` does: row b of `q` attends over the first
+        /// `lengths[b]` rows of `k_caches[b]` and `v_caches[b]`. With `k`
+        /// and `v`, row b of each is first stored in those caches at row
+        /// `lengths[b] - 1` and the attention reads a view of the rows so
+        /// far (a self-attention step); without, the caches hold exactly
+        /// `lengths[b]` rows (cross-attention over an encoder's keys). The
+        /// lengths are a slice, so a plan holds them as host data rather
+        /// than one scalar each. Null declines;
+        /// `ComputeBackend.decodeAttentionRows` runs the rows one at a time
+        /// (`decodeAttentionRowsEach`).
+        decodeAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Stage `stage` of the step a resident model registered with this
         /// backend under `model` (a model with its own kernels and device
         /// state, such as Qwen4). Its kernels take their positions and
@@ -6855,6 +6865,51 @@ pub const ComputeBackend = struct {
         return self.cacheRowsEach(allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
     }
 
+    /// Decode rows of several sequences attending over their own caches
+    /// (`VTable.decodeAttentionRows`; else `decodeAttentionRowsEach`).
+    pub fn decodeAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) !CT {
+        if (self.vtable.decodeAttentionRows) |attend| {
+            if (try attend(self.ptr, q, k, v, k_caches, v_caches, lengths, heads, head_dim)) |out| return out;
+        }
+        return self.decodeAttentionRowsEach(allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
+    }
+
+    /// Each sequence's row on its own, through the calls a one-row decode
+    /// step makes (`cacheWrite`, a view of the written rows, a one-row
+    /// `crossAttention`), so each row's result is the bits its own step
+    /// gets. The rows are joined in order. A backend's
+    /// `decodeAttentionRows` can be this over itself.
+    pub fn decodeAttentionRowsEach(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) !CT {
+        if (lengths.len == 0 or k_caches.len != lengths.len or v_caches.len != lengths.len or (k == null) != (v == null)) return error.InvalidTensorShape;
+        const width = heads * head_dim;
+        var joined: ?CT = null;
+        errdefer if (joined) |tensor| self.free(tensor);
+        for (lengths, 0..) |length, item| {
+            if (length == 0) return error.InvalidTensorShape;
+            const q_row = try self.sliceRows2D(allocator, q, item, 1, width);
+            defer self.free(q_row);
+            const out = if (k) |keys| written: {
+                inline for (.{ keys, v.? }, .{ k_caches[item], v_caches[item] }) |rows, cache| {
+                    const row = try self.sliceRows2D(allocator, rows, item, 1, width);
+                    defer self.free(row);
+                    try self.cacheWrite(cache, row, length - 1, 1, width);
+                }
+                const k_view = try self.sliceRows2D(allocator, k_caches[item], 0, length, width);
+                defer self.free(k_view);
+                const v_view = try self.sliceRows2D(allocator, v_caches[item], 0, length, width);
+                defer self.free(v_view);
+                break :written try self.crossAttention(q_row, k_view, v_view, null, 1, 1, length, heads, head_dim);
+            } else try self.crossAttention(q_row, k_caches[item], v_caches[item], null, 1, 1, length, heads, head_dim);
+            if (joined) |previous| {
+                defer self.free(out);
+                const both = try self.concatRows2D(allocator, previous, out, item, 1, width);
+                self.free(previous);
+                joined = both;
+            } else joined = out;
+        }
+        return joined.?;
+    }
+
     /// Each sequence's row on its own: with `written`, a
     /// `cacheAppendAttention` at `positions[b]`; without, a `cacheAttention`
     /// over the first `positions[b]` rows. The rows are joined in order.
@@ -7300,6 +7355,16 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn rmsNormTripleProjection(self: *const ComputeBackend, request: *const RmsNormTripleRequest) !?RmsNormTripleResult {
+        const op = self.vtable.rmsNormTripleProjection orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn rmsNormProjectionInput(self: *const ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) !?CT {
+        const op = self.vtable.rmsNormProjectionInput orelse return null;
+        return op(self.ptr, input, weight, dim, eps);
+    }
+
     pub fn rmsNormTriple(self: *const ComputeBackend, input: CT, first_weight: CT, second_weight: CT, third_weight: CT, dim: usize, eps: f32) !?RmsNormTripleResult {
         if (self.vtable.rmsNormTriple) |f| {
             return f(self.ptr, input, first_weight, second_weight, third_weight, dim, eps);
@@ -7414,6 +7479,21 @@ pub const ComputeBackend = struct {
 
     pub fn linearScaled(self: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) !?CT {
         if (self.vtable.linearScaled) |f| return f(self.ptr, input, weight, bias, rows, in_dim, out_dim, scale);
+        return null;
+    }
+
+    /// `linear` in full F32 arithmetic (`VTable.linearStrictF32`), or
+    /// `linearNoBias` when `bias` is null. Falls back to those entries on a
+    /// backend without a reduced-precision projection policy.
+    pub fn linearStrictF32(self: *const ComputeBackend, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+        if (self.vtable.linearStrictF32) |f| if (try f(self.ptr, input, weight, bias, rows, in_dim, out_dim)) |out| return out;
+        return if (bias) |value| self.linear(input, weight, value, rows, in_dim, out_dim) else self.linearNoBias(input, weight, rows, in_dim, out_dim);
+    }
+
+    /// A one-channel convolution, ReLU and a depthwise convolution in one
+    /// pass (`VTable.convReluDepthwise2d`); null when the backend declines.
+    pub fn convReluDepthwise2d(self: *const ComputeBackend, input: CT, dense_weight: CT, dense_bias: CT, depthwise_weight: CT, depthwise_bias: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) !?CT {
+        if (self.vtable.convReluDepthwise2d) |f| return f(self.ptr, input, dense_weight, dense_bias, depthwise_weight, depthwise_bias, channels, height, width, kernel, stride, padding);
         return null;
     }
 
@@ -7643,20 +7723,6 @@ pub const ComputeBackend = struct {
         if ((bias == null) != (scale == null)) return error.InvalidTensorShape;
         const op = self.vtable.spatialPoolPrepare orelse return null;
         return op(self.ptr, input, bias, scale, params);
-    }
-
-    pub fn runEmbeddingGemma2SourceVisionTower(self: *const ComputeBackend, input: CT, sequence: usize, source_sequence: usize, grid_x: usize, grid_y: usize, batch: usize) !?CT {
-        const services = self.vtable.operation_services orelse return error.UnsupportedSourceArithmeticReceiver;
-        if (!services.accepts(self.vtable)) return error.UnsupportedSourceArithmeticReceiver;
-        _ = try @import("kernel_geometry.zig").SourceGemmRows.resolve(sequence, source_sequence);
-        if (batch == 0 or batch > 8 or grid_x == 0 or grid_y == 0 or try std.math.mul(usize, grid_x, grid_y) != sequence) return error.InvalidShape;
-        const op = self.vtable.regions.vision.sourceEncoderTower orelse return error.SourceStorageUnavailable;
-        return op(self.ptr, input, sequence, source_sequence, grid_x, grid_y, batch, self.execution_control);
-    }
-
-    pub fn runEmbeddingGemma2VisionTower(self: *const ComputeBackend, input: CT, sequence: usize, grid_x: usize, grid_y: usize, batch: usize) !?CT {
-        const op = self.vtable.regions.vision.encoderTower orelse return null;
-        return op(self.ptr, input, sequence, grid_x, grid_y, batch, self.execution_control);
     }
 
     pub fn preprocessEmbeddingGemma2ImagePatchesInto(self: *const ComputeBackend, destination: CT, row_offset: usize, rgb: []const u8, width: u32, height: u32, stride: usize, target_width: u32, target_height: u32) !bool {
@@ -8192,35 +8258,6 @@ pub const ComputeBackend = struct {
         return output;
     }
 
-    pub fn supportsAudioExecution(self: *const ComputeBackend) bool {
-        return self.vtable.regions.audio_execution.execute != null;
-    }
-
-    pub fn audioExecution(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT) !?CT {
-        return self.audioExecutionWithArenaFunding(key, inputs, context, run, false, null);
-    }
-
-    /// The callback borrows read-only inputs and returns an independent output.
-    pub fn audioExecutionWithArenaFunding(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, defer_arena: bool, geometry: ?GroupedAudioGeometry) !?CT {
-        const op = self.vtable.regions.audio_execution.execute orelse return null;
-        const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
-        defer if (self.vtable.regions.audio_execution.setControl) |set| {
-            _ = set(self.ptr, previous);
-        };
-        try self.checkExecutionControl();
-        const cleanup = if (self.call_context) |invocation| invocation.cleanup else @import("../execution/cleanup_context.zig").Context{};
-        const dispatch: AudioDispatch = .{
-            .cleanup = cleanup,
-            .control = self.execution_control,
-            .defer_arena = defer_arena,
-            .workspace = if (geometry) |group| group.recipe.workspace else null,
-            .geometry = geometry,
-        };
-        const result = try self.observeBackendEntry(.audio_execution, op, .{ self.ptr, key, inputs, context, run, dispatch });
-        errdefer if (result) |ct| self.free(ct);
-        try self.checkExecutionControl();
-        return result;
-    }
     pub fn supportsAudioBatchLayouts(self: *const ComputeBackend) bool {
         return self.vtable.channelLayerNormReluBatch != null and self.vtable.flattenChannelsTimeFreqBatch != null and if (self.vtable.audioBatchLayoutsEnabled) |op| op(self.ptr) else false;
     }
@@ -8302,6 +8339,11 @@ pub const ComputeBackend = struct {
     pub fn activationMultiply(self: *const ComputeBackend, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.activationMultiply orelse return null;
         return op(self.ptr, gate, up, activation);
+    }
+
+    pub fn activationMultiplyBounded(self: *const ComputeBackend, request: *const ActivationMultiplyBoundedRequest) !?CT {
+        const op = self.vtable.activationMultiplyBounded orelse return null;
+        return op(self.ptr, request);
     }
 
     pub fn activationMultiplySliceLastDim(self: *const ComputeBackend, gate: CT, source: CT, start: usize, stop: usize, activation: DecoderRuntimeActivationKind) !?CT {
@@ -8464,21 +8506,6 @@ pub const ComputeBackend = struct {
         const joined = try self.concat(rotated, tail, rows, rotary_dim, head_dim - rotary_dim);
         defer self.free(joined);
         return (try self.reshape2d(joined, token_count, try std.math.mul(usize, heads, head_dim))) orelse error.UnsupportedOperation;
-    }
-
-    pub fn runEmbeddingVisionFFN(self: *const ComputeBackend, input: CT, layer: usize) !?CT {
-        const run = self.vtable.embeddingVisionFFN orelse return null;
-        try self.checkExecutionControl();
-        const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
-        defer if (self.vtable.regions.audio_execution.setControl) |set| {
-            _ = set(self.ptr, previous);
-        };
-        const output = try run(self.ptr, input, layer);
-        self.checkExecutionControl() catch |err| {
-            if (output) |ct| self.free(ct);
-            return err;
-        };
-        return output;
     }
 
     pub fn visionNormRope(self: *const ComputeBackend, input: CT, weight: CT, params: VisionNormRopeParams) !?CT {
@@ -9102,13 +9129,6 @@ pub const ComputeBackend = struct {
 
     pub fn debertaEncoderLayer(self: *const ComputeBackend, request: *const DebertaEncoderLayerRequest) !?CT {
         if (self.vtable.regions.relative_encoder.layer) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
-    }
-
-    pub fn nomicBertEncoderLayer(self: *const ComputeBackend, request: *const NomicBertEncoderLayerRequest) !?CT {
-        if (self.vtable.regions.sequence_encoder.rotaryLayer) |op| {
             return op(self.ptr, request);
         }
         return null;
@@ -10591,7 +10611,7 @@ test "embeddinggemma2 streamed FFN restores controls and releases post-cancel ou
 
 test {
     _ = kernel_descriptor;
-    _ = @import("embedding_vision_plan.zig");
+    _ = @import("vision_tower_budget.zig");
 }
 
 test "MTP shared verify decision covers correction bonus EOS and checked geometry" {
@@ -10719,34 +10739,6 @@ test "decoder assigned output contracts decline legacy providers before submissi
     _ = try cb.decoderRuntimeApplyMultiplyAdd(&.{ .lhs = value, .rhs = value, .addend = value, .dim = 1 });
     _ = try cb.decoderRuntimeApplyMultiplyAdd2(&.{ .lhs0 = value, .rhs0 = value, .lhs1 = value, .rhs1 = value, .dim = 1 });
     try std.testing.expectEqual(@as(usize, 4), submissions);
-}
-
-test "audio execution forwards caller cleanup authority" {
-    const Cleanup = @import("../execution/cleanup_context.zig").Context;
-    const Invocation = @import("../execution/invocation_context.zig").Context;
-    const Epoch = @import("../execution/retirement_sink.zig").Epoch;
-    const Fixture = struct {
-        fn execute(raw: *anyopaque, _: u64, _: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: ComputeBackend.AudioDispatch) anyerror!?CT {
-            const observed: *Cleanup = @ptrCast(@alignCast(raw));
-            observed.* = dispatch.cleanup;
-            return try run(context, &.{});
-        }
-        fn body(_: *anyopaque, _: []const CT) anyerror!CT {
-            return @ptrFromInt(16);
-        }
-    };
-    var table = @import("native_compute.zig").vtable_impl;
-    table.regions.audio_execution.execute = Fixture.execute;
-    var observed: Cleanup = .{};
-    var cb = ComputeBackend{ .ptr = &observed, .vtable = &table };
-    const epoch: Epoch = undefined;
-    const invocation: Invocation = .{ .cleanup = .{ .boundary = &epoch } };
-    cb.call_context = &invocation;
-    try std.testing.expect((try cb.audioExecution(0, &.{}, &observed, Fixture.body)) != null);
-    try std.testing.expect(observed.boundary == &epoch);
-    cb.call_context = null;
-    try std.testing.expect((try cb.audioExecution(0, &.{}, &observed, Fixture.body)) != null);
-    try std.testing.expect(observed.boundary == null and !observed.outside_execution);
 }
 
 test "explicit invocation header free forwards caller cleanup and raw fallback never recurses" {

@@ -771,7 +771,9 @@ fn longExecutorHttpCanonicalShape(metal: bool, environment: [:0]const u8) !void 
     // The 37KB real section plus schema/JSON overhead exceeds the 64KB cap
     // other tests in this file use for short bodies.
     ctx.max_request_body_size = 128 * 1024;
-    ctx.application_deadline_ns = platform.time.monotonicNs() + 180 * std.time.ns_per_s;
+    // Debug native builds take over 180 s for this document (as the
+    // extractDirect tests' 900 s deadline allows).
+    ctx.application_deadline_ns = platform.time.monotonicNs() + 900 * std.time.ns_per_s;
     var response = try node.extractJSON(&ctx);
     defer response.deinit();
     errdefer std.debug.print("long-document HTTP response: status={d} body={s}\n", .{ response.status.code, response.body orelse "<absent>" });
@@ -980,7 +982,9 @@ fn corpusMaximumHttpCanonicalShape(environment: [:0]const u8) !void {
     var ctx = httpx.Context.init(a, std.testing.io, &request);
     defer ctx.deinit();
     ctx.max_request_body_size = 128 * 1024;
-    ctx.application_deadline_ns = platform.time.monotonicNs() + 180 * std.time.ns_per_s;
+    // Debug native builds take over 180 s for this document (as the
+    // extractDirect tests' 900 s deadline allows).
+    ctx.application_deadline_ns = platform.time.monotonicNs() + 900 * std.time.ns_per_s;
     var response = try node.extractJSON(&ctx);
     defer response.deinit();
     errdefer std.debug.print("corpus-maximum HTTP response: status={d} body={s}\n", .{ response.status.code, response.body orelse "<absent>" });

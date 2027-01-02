@@ -79,7 +79,8 @@ pub const ModelOptions = struct {
     /// Run forwards through plan execution (`plan/compute.zig`): calls are
     /// deferred into segments between readbacks and rewritten per backend.
     /// Off runs every call eagerly, as written. Null follows
-    /// `plan.requested()` (on unless `ANTFLY_INFERENCE_PLAN=0`).
+    /// `plan.requested()` (on unless a test or the browser host turns it
+    /// off).
     plan: ?bool = null,
 };
 

@@ -255,6 +255,59 @@ test "laya training interrupted accumulation resumes to identical serving weight
     try std.testing.expectEqual(@as(f32, 1), exported.scale(.choice, 3));
 }
 
+// The Metal job recorded by a plan (each segment one resident batch frame)
+// against the same job issued on the Metal backend directly: identical
+// exported weights. Each arm runs at two lengths; the difference over the
+// extra microbatches is the step time without loading and export.
+test "laya training planned Metal job matches the direct Metal job" {
+    const root = platform.env.getenv("ANTFLY_LAYA_REFERENCE") orelse return error.SkipZigTest;
+    if (!@import("build_options").enable_metal or !@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const job = @import("job.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const directory = try temp.dir.realPathFileAlloc(io, ".", scratch);
+    const lengths = [_]u32{ 2, 8 };
+    var times: [2][2][3]u64 = undefined;
+    var digests: [2][2][32]u8 = undefined;
+    var run_index: usize = 0;
+    for (0..3) |rep| for (lengths, 0..) |epochs, length| for ([_]bool{ false, true }, 0..) |planned, arm| {
+        run_index += 1;
+        const c = job.Config{
+            .model_dir = try std.fs.path.join(scratch, &.{ root, "model" }),
+            .train_file = try std.fs.path.join(scratch, &.{ root, "train.jsonl" }),
+            .eval_file = try std.fs.path.join(scratch, &.{ root, "eval.jsonl" }),
+            .output_dir = try std.fmt.allocPrint(scratch, "{s}/run-{d}", .{ directory, run_index }),
+            .backend = .metal,
+            .planned = planned,
+            .epochs = epochs,
+            .batch_size = 2,
+            .gradient_accumulation = 1,
+            .encoder_lr = 0.0001,
+            .head_lr = 0.001,
+            .head_dropout = 0.1,
+        };
+        var admission = @import("../../runtime/tier/memory.zig").AdmissionController{};
+        const start = platform.time.monotonicNs();
+        try job.execute(a, io, c, &admission);
+        times[length][arm][rep] = platform.time.monotonicNs() - start;
+        if (rep == 0) digests[length][arm] = @import("data.zig").digest(try files.readFile(scratch, try std.fs.path.join(scratch, &.{ c.output_dir, "model", "model.safetensors" })));
+    };
+    for (digests) |pair| try std.testing.expectEqual(pair[0], pair[1]);
+    var per: [2]f64 = undefined;
+    for (0..2) |arm| {
+        var deltas: [3]u64 = undefined;
+        for (&deltas, 0..) |*d, rep| d.* = times[1][arm][rep] -| times[0][arm][rep];
+        std.mem.sort(u64, &deltas, {}, std.sort.asc(u64));
+        per[arm] = @as(f64, @floatFromInt(deltas[1])) / @as(f64, @floatFromInt(2 * (lengths[1] - lengths[0]))) / 1e6;
+    }
+    std.debug.print("laya_training_timing backend=metal microbatches={d}..{d} direct_ms_per_microbatch={d:.3} planned_ms_per_microbatch={d:.3}\n", .{ 2 * lengths[0], 2 * lengths[1], per[0], per[1] });
+}
+
 test "laya training with frozen lower layers keeps them exact and trains the rest" {
     const root = platform.env.getenv("ANTFLY_LAYA_REFERENCE") orelse return error.SkipZigTest;
     const job = @import("job.zig");

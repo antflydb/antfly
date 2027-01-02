@@ -66,9 +66,9 @@ trap stop_server EXIT
 trap 'stop_server; exit 143' INT TERM
 case $cmd in
   ours)
-    $SETSID nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port 28991 --max-loaded-models 1 $RUN_ARGS > "$WORK/ours-$tag.log" 2>&1 9>&- &
+    $SETSID nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "${OURS_PORT:-28991}" --max-loaded-models 1 $RUN_ARGS > "$WORK/ours-$tag.log" 2>&1 9>&- &
     pid=$!
-    url=http://127.0.0.1:28991; ready=/ai/v1/models; model=thinkingmachines/Inkling-2-Mini;;
+    url=http://127.0.0.1:${OURS_PORT:-28991}; ready=/ai/v1/models; model=thinkingmachines/Inkling-2-Mini;;
   vllm)
     (cd "$WORK" && CPATH=${VLLM_CPATH:-$CPATH} HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 \
       $SETSID nohup "${VLLM_PY:-$HOME/ref/torch/bin/python}" -I "$here/vllm_sdpa_launch.py" serve "$M" --served-model-name inkling \

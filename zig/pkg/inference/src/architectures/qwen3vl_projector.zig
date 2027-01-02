@@ -2958,8 +2958,8 @@ const DeviceDeepstackTaps = struct {
     }
 };
 
-/// The tower through a plan, unless plans are off
-/// (`ANTFLY_INFERENCE_PLAN=0` or `ANTFLY_QWEN35_VISION_PLAN=0`), the forward
+/// The tower through a plan, unless plans are off (a test or the browser
+/// host turned them off, or `ANTFLY_QWEN35_VISION_PLAN=0`), the forward
 /// reads layers between blocks (`taps`), or it needed an entry plans cannot
 /// represent: then the same ops forward runs on the backend directly.
 fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, taps: ?*Taps) !CT {

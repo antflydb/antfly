@@ -1595,6 +1595,7 @@ pub fn build(b: *std.Build) void {
     // Keep it out of the smaller operator regression test closure.
     inline for (.{
         .{ "decider-cuda", "Decider CUDA", 12, "Run focused Decider CUDA qualification, operator regressions and the upstream text fixture check" },
+        .{ "decider-adapters-cuda", "Decider CUDA adapters", 12, "Check the planned Decider adapter step against the direct resident step on CUDA" },
         .{ "decider-metal", "Decider Metal", 12, "Check Perplexity Decider on Metal against an upstream text fixture" },
         .{ "lightonocr3", "LightOnOCR3", 12, "Check the LightOnOCR-3 tower, reader and plan paths (build with install-test-lightonocr3, run under the GPU lock)" },
     }) |suite| {
@@ -1910,6 +1911,11 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, name, "train-decider") or std.mem.eql(u8, name, "merge-decider") or
                 std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
                 install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+            // One trainer alone, for a timing build.
+            if (std.mem.eql(u8, name, "train-decider"))
+                b.step("install-train-decider", "Install the Decider CUDA trainer alone").dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+            if (std.mem.eql(u8, name, "train-gliner25"))
+                b.step("install-train-gliner25", "Install the GLiNER2.5 trainer alone").dependOn(&b.addInstallArtifact(command.executable, .{}).step);
         }
     }
     _ = finetune_workflows.register(finetune_ctx);

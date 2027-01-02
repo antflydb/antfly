@@ -496,7 +496,7 @@ pub const MetalKvStorage = struct {
     /// Remove every binding for `sequence_id`. Full-history page-pool slots
     /// remain live because retained physical block ids may still reference
     /// their bytes; only sequence-owned ring/legacy slots are reset/reclaimed.
-    fn releaseSequenceSlots(self: *MetalKvStorage, sequence_id: storage_runtime.SequenceId) void {
+    pub fn releaseSequenceSlots(self: *MetalKvStorage, sequence_id: storage_runtime.SequenceId) void {
         var keys: [metal_runtime.attention_span_slot_capacity]SlotKey = undefined;
         while (true) {
             var it = self.slot_map.iterator();

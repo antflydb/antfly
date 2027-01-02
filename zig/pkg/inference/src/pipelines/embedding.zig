@@ -856,7 +856,7 @@ pub const EmbeddingPipeline = struct {
                 expanded.sequence = prepared.sequence;
                 expanded.preprocessing_complete = true;
                 try stage.retain(expanded);
-                const result = try stage.runResidentEmbeddingEncoder(allocator, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, prepared.resident_embeddings.?, prepared.attention_mask, 1, prepared.sequence, 768, false);
+                const result = try stage.runPlannedEmbeddingEncoder(allocator, cfg, prepared.resident_embeddings.?, prepared.attention_mask, 1, prepared.sequence, 768, false);
                 self.last_input_tokens +|= prepared.sequence;
                 return result;
             }
@@ -1979,8 +1979,9 @@ pub const EmbeddingPipeline = struct {
                 for (mask) |value| active_rows += @intFromBool(value != 0);
                 // A cohort runs as one forward up to the model's 8,192 rows
                 // (active rows when compact); larger ones run per item.
+                const plans = try session_factory.getEmbeddingGemma2PlanCache(self.session);
                 const embeddings = if ((@import("../architectures/embedding_gemma2.zig").compactRowsOn(&managed.backend) and active_rows <= 8192 and batch <= 64) or batch * effective_len <= 8192)
-                    try @import("embedding_gemma2.zig").preparedTextsPlanned(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions, try session_factory.getEmbeddingGemma2PlanCache(self.session))
+                    try @import("embedding_gemma2.zig").preparedTextsPlanned(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions, plans)
                 else blk: {
                     const vectors = try alloc.alloc([]f32, batch);
                     var initialized: usize = 0;
@@ -1990,7 +1991,9 @@ pub const EmbeddingPipeline = struct {
                     }
                     for (vectors, 0..) |*vector, index| {
                         if (self.execution_control) |control| try control.check();
-                        vector.* = try @import("embedding_gemma2.zig").preparedText(&managed.backend, alloc, cfg, ids_i64[index * effective_len ..][0..effective_len], mask[index * effective_len ..][0..effective_len], dimensions);
+                        const one = try @import("embedding_gemma2.zig").preparedTextsPlanned(&managed.backend, alloc, cfg, ids_i64[index * effective_len ..][0..effective_len], mask[index * effective_len ..][0..effective_len], 1, effective_len, dimensions, plans);
+                        vector.* = one[0];
+                        alloc.free(one);
                         initialized += 1;
                     }
                     break :blk vectors;

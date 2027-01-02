@@ -78,6 +78,11 @@ extern "C" __global__ void attention_match_rotate_queries(const float* input, fl
     for (int d = tid; d < dim; d += 256) output[base + d] = values[d];
 }
 
+// Kept rows one split partial covers. Short splits give a decode step
+// enough blocks (a 512-row sliding window is eight splits per query head)
+// and shorten each block's serial value loop; attention_match_decode.zig
+// sizes splits with the same constant.
+#define AM_TILE 64
 template<class T> __device__ float am_load(const T* p) { return float(*p); }
 template<> __device__ float am_load(const __half* p) { return __half2float(*p); }
 
@@ -96,8 +101,8 @@ __device__ void am_decode_partial(const float* queries, const float* rotated_que
     const T* keys = static_cast<const T*>(head.keys);
     const T* values = static_cast<const T*>(head.values);
     const float* q = queries + size_t(query) * dim;
-    for (int r = warp; r < 256; r += 8) {
-        const uint64_t logical_row = uint64_t(blockIdx.x) * 256 + r;
+    for (int r = warp; r < AM_TILE; r += 8) {
+        const uint64_t logical_row = uint64_t(blockIdx.x) * AM_TILE + r;
         const uint64_t row = (head.start + logical_row) % head.capacity;
         bool visible = logical_row < head.rows;
         if (visible) {
@@ -131,7 +136,7 @@ __device__ void am_decode_partial(const float* queries, const float* rotated_que
         }
     }
     __syncthreads();
-    scratch[tid] = scores[tid];
+    scratch[tid] = tid < AM_TILE ? scores[tid] : -CUDART_INF_F;
     __syncthreads();
     for (int stride = 128; stride; stride >>= 1) {
         if (tid < stride) scratch[tid] = fmaxf(scratch[tid], scratch[tid + stride]);
@@ -139,7 +144,7 @@ __device__ void am_decode_partial(const float* queries, const float* rotated_que
     }
     const float maximum = scratch[0];
     __syncthreads(); // all readers finish before sum reduction reuses scratch
-    const float probability = maximum == -CUDART_INF_F ? 0 : expf(scores[tid] - maximum);
+    const float probability = tid >= AM_TILE || maximum == -CUDART_INF_F ? 0 : expf(scores[tid] - maximum);
     scores[tid] = probability;
     scratch[tid] = probability;
     __syncthreads();
@@ -151,8 +156,8 @@ __device__ void am_decode_partial(const float* queries, const float* rotated_que
     if (tid == 0) { out[dim] = scratch[0]; out[dim + 1] = maximum; }
     for (int d = tid; d < dim; d += 256) {
         float sum = 0;
-        for (int r = 0; r < 256; ++r) {
-            const uint64_t logical_row = uint64_t(blockIdx.x) * 256 + r;
+        for (int r = 0; r < AM_TILE; ++r) {
+            const uint64_t logical_row = uint64_t(blockIdx.x) * AM_TILE + r;
             if (logical_row < head.rows && scores[r] != 0) {
                 const int64_t index = row_indices[r];
                 float value;

@@ -455,3 +455,6 @@ kernel void antfly_f16_affine_f16_input_tile32x64(device half*x[[buffer(0)]],dev
 // native-program:entry antfly_f16_affine_f16_output_tile32x64
 // native-program:indent 8
 kernel void antfly_f16_affine_f16_output_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device half*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,float,half,half>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_bf16_affine_clamp_tile32x64
+// native-program:indent 8
+kernel void antfly_bf16_affine_clamp_tile32x64(device float*x[[buffer(0)]],device bfloat*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],constant float4&bounds[[buffer(5)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,2,5,float,bfloat,float>(x,w,bias,bias,y,p,group,bounds); }

@@ -140,22 +140,19 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(gpu_samples);
     const frame_wait_samples = try allocator.alloc(u64, opts.measure_iters);
     defer allocator.free(frame_wait_samples);
-    const encoder_cpu_samples = try allocator.alloc(u64, opts.measure_iters);
-    defer allocator.free(encoder_cpu_samples);
     var checksum: f64 = 0;
     var last_compute_encoders: u64 = 0;
     var last_blit_encoders: u64 = 0;
     var last_command_ops: u64 = 0;
     const rss_before = currentResidentBytes();
     const swap_before = currentSwapBytes();
-    for (samples, gpu_samples, frame_wait_samples, encoder_cpu_samples) |*sample, *gpu_sample, *frame_wait_sample, *encoder_cpu_sample| {
+    for (samples, gpu_samples, frame_wait_samples) |*sample, *gpu_sample, *frame_wait_sample| {
         const start = nowNs();
         const embeddings = try pipeline.embedTokenized(input_ids, attention_mask, opts.batch, opts.seq_len);
         sample.* = nowNs() - start;
         const after = pipeline.lastResidentBackendTiming() orelse return error.ResidentTimingUnavailable;
         gpu_sample.* = @intCast(after.provider.decoder_runtime_frame_gpu_nanos);
         frame_wait_sample.* = @intCast(after.provider.decoder_runtime_frame_wait_nanos);
-        encoder_cpu_sample.* = @intCast(after.provider.metal_runtime_nomic_bert_encoder_layer_nanos);
         last_compute_encoders = after.provider.metal_runtime_last_frame_compute_encoder_count;
         last_blit_encoders = after.provider.metal_runtime_last_frame_blit_encoder_count;
         last_command_ops = after.provider.metal_runtime_last_frame_planned_command_op_count;
@@ -171,13 +168,12 @@ pub fn main(init: std.process.Init) !void {
     const timing = try summarize(allocator, samples);
     const gpu_timing = try summarize(allocator, gpu_samples);
     const frame_wait_timing = try summarize(allocator, frame_wait_samples);
-    const encoder_cpu_timing = try summarize(allocator, encoder_cpu_samples);
     const provider = pipeline.lastResidentBackendTiming().?.provider;
 
     // JSONL is intentional: callers can append one fully-qualified cell at a
     // time to an artifact outside the worktree without parsing log text.
     std.debug.print(
-        "{{\"kind\":\"nomic_direct\",\"model\":\"{s}\",\"model_sha\":\"{s}\",\"backend\":\"{s}\",\"device\":\"{s}\",\"fixture_seed\":{d},\"batch\":{d},\"sequence_length\":{d},\"warmups\":{d},\"repeats\":{d},\"mean_ms\":{d:.6},\"p50_ms\":{d:.6},\"p95_ms\":{d:.6},\"gpu_frame_p50_ms\":{d:.6},\"gpu_frame_p95_ms\":{d:.6},\"frame_wait_p50_ms\":{d:.6},\"encoder_cpu_p50_ms\":{d:.6}",
+        "{{\"kind\":\"nomic_direct\",\"model\":\"{s}\",\"model_sha\":\"{s}\",\"backend\":\"{s}\",\"device\":\"{s}\",\"fixture_seed\":{d},\"batch\":{d},\"sequence_length\":{d},\"warmups\":{d},\"repeats\":{d},\"mean_ms\":{d:.6},\"p50_ms\":{d:.6},\"p95_ms\":{d:.6},\"gpu_frame_p50_ms\":{d:.6},\"gpu_frame_p95_ms\":{d:.6},\"frame_wait_p50_ms\":{d:.6}",
         .{
             fixture.model,
             opts.model_sha,
@@ -194,11 +190,10 @@ pub fn main(init: std.process.Init) !void {
             nsToMs(gpu_timing.p50_ns),
             nsToMs(gpu_timing.p95_ns),
             nsToMs(frame_wait_timing.p50_ns),
-            nsToMs(encoder_cpu_timing.p50_ns),
         },
     );
     std.debug.print(
-        ",\"command_counts\":{{\"compute_encoders\":{d},\"blit_encoders\":{d},\"planned_ops\":{d},\"mps_dense_linear\":{d},\"attention\":{d},\"attention_project\":{d},\"ffn\":{d},\"ffn_norm\":{d},\"embedding\":{d},\"tail\":{d},\"other\":{d}}},\"nomic_layers\":{{\"attempts\":{d},\"successes\":{d},\"fallbacks\":{d},\"borrowed_f32_weights\":{d},\"rope_pairs\":{d},\"rope_pair_fallbacks\":{d},\"sdpa_q8\":{d},\"ffn_fused\":{d},\"ffn_fused_failures\":{d},\"pool_normalize_attempts\":{d},\"pool_normalize_successes\":{d},\"pool_normalize_failures\":{d}}},\"residency\":{{\"device_buffers_created\":{d},\"to_host_calls\":{d},\"to_host_device_calls\":{d}}},\"output_checksum\":{d:.9},\"rss_bytes\":{{\"before\":{d},\"after\":{d}}},\"swap_bytes\":{{\"before\":{d},\"after\":{d},\"available\":{}}}}}\n",
+        ",\"command_counts\":{{\"compute_encoders\":{d},\"blit_encoders\":{d},\"planned_ops\":{d},\"mps_dense_linear\":{d},\"attention\":{d},\"attention_project\":{d},\"ffn\":{d},\"ffn_norm\":{d},\"embedding\":{d},\"tail\":{d},\"other\":{d}}},\"nomic\":{{\"borrowed_f32_weights\":{d},\"pool_normalize_attempts\":{d},\"pool_normalize_successes\":{d},\"pool_normalize_failures\":{d}}},\"residency\":{{\"device_buffers_created\":{d},\"to_host_calls\":{d},\"to_host_device_calls\":{d}}},\"output_checksum\":{d:.9},\"rss_bytes\":{{\"before\":{d},\"after\":{d}}},\"swap_bytes\":{{\"before\":{d},\"after\":{d},\"available\":{}}}}}\n",
         .{
             last_compute_encoders,
             last_blit_encoders,
@@ -211,15 +206,7 @@ pub fn main(init: std.process.Init) !void {
             provider.metal_runtime_last_frame_compute_region_embedding_count,
             provider.metal_runtime_last_frame_compute_region_tail_count,
             provider.metal_runtime_last_frame_compute_region_other_count,
-            provider.metal_runtime_nomic_bert_encoder_layer_attempts,
-            provider.metal_runtime_nomic_bert_encoder_layer_successes,
-            provider.metal_runtime_nomic_bert_encoder_layer_fallbacks,
             provider.metal_runtime_nomic_bert_borrowed_f32_weight_hits,
-            provider.metal_runtime_nomic_bert_rope_pair_calls,
-            provider.metal_runtime_nomic_bert_rope_pair_fallbacks,
-            provider.metal_runtime_nomic_bert_sdpa_q8_calls,
-            provider.metal_runtime_nomic_bert_ffn_fused_calls,
-            provider.metal_runtime_nomic_bert_ffn_fused_failures,
             provider.metal_runtime_nomic_bert_pool_normalize_attempts,
             provider.metal_runtime_nomic_bert_pool_normalize_successes,
             provider.metal_runtime_nomic_bert_pool_normalize_failures,

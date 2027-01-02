@@ -196,6 +196,178 @@ pub fn plannedEncoder(cb: *ComputeBackend, cache: *plan_mod.Cache, allocator: st
     return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = replay_inputs[0..if (positions != null) 2 else 1], .host = 0 });
 }
 
+/// `plannedEncoder` from PCM: the log-mel front end runs on the device as
+/// the forward's first ops (`deviceLogMel`), over the rows
+/// `audio.whisperPcmRows` cut, `[batch, rows.count, hop]` (a batch of
+/// clips each with its own log-mel floor). One planned forward covers the
+/// front end and the encoder.
+pub fn plannedEncoderPcm(cb: *ComputeBackend, cache: *plan_mod.Cache, allocator: std.mem.Allocator, config: Config, rows: []const f32, batch: usize, row_count: usize, frames: usize) !?CT {
+    const audio = @import("../pipelines/audio.zig");
+    const hop: usize = audio.WHISPER_HOP_LENGTH;
+    if (batch == 0 or rows.len != batch * row_count * hop or row_count != frames + audio.WhisperPcmRows.blocks - 1) return error.InvalidInputShape;
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        config: Config,
+        rows: CT,
+        positions: ?CT,
+        batch: usize,
+        row_count: usize,
+        frames: usize,
+
+        pub fn run(f: @This(), backend: *ComputeBackend) !CT {
+            const n_mels = f.config.num_mel_bins;
+            const width = n_mels * f.frames;
+            // Each clip's features, joined as rows of `[batch, n_mels * frames]`.
+            var joined: ?CT = null;
+            defer if (joined) |tensor| backend.free(tensor);
+            for (0..f.batch) |clip| {
+                const clip_rows = try backend.sliceRows2D(f.allocator, f.rows, clip * f.row_count, f.row_count, @import("../pipelines/audio.zig").WHISPER_HOP_LENGTH);
+                defer backend.free(clip_rows);
+                const one = try deviceLogMel(backend, f.allocator, clip_rows, f.frames, n_mels);
+                defer backend.free(one);
+                const flat = try backend.primReshape(one, &.{ 1, @intCast(width) });
+                if (joined) |previous| {
+                    defer backend.free(flat);
+                    joined = try backend.concatRows2D(f.allocator, previous, flat, clip, 1, width);
+                    backend.free(previous);
+                } else joined = flat;
+            }
+            const features = try backend.primReshape(joined.?, &.{ @intCast(f.batch), @intCast(n_mels), @intCast(f.frames) });
+            defer backend.free(features);
+            if (f.positions) |ids| return encoderForwardTensorPositioned(backend, f.allocator, f.config, features, f.batch, f.frames, ids);
+            return encoderForwardTensor(backend, f.allocator, f.config, features, f.batch, f.frames);
+        }
+    };
+    const pcm = try cb.fromFloat32Shape(rows, &.{ @intCast(batch * row_count), @intCast(hop) });
+    defer cb.free(pcm);
+    const positions = try encoderPositionIds(cb, allocator, config, batch, frames);
+    defer if (positions) |ids| cb.free(ids);
+    const key = plan_mod.key("whisper-encoder-pcm", &[_]usize{ batch, config.num_mel_bins, frames });
+    const forward = Forward{ .allocator = allocator, .config = config, .rows = pcm, .positions = positions, .batch = batch, .row_count = row_count, .frames = frames };
+    const replay_inputs = [2]CT{ pcm, positions orelse pcm };
+    var options = plan_mod.convertedOptionsFor(cb);
+    options.rewrites = plan_mod.rewrites.forConvertedDense(cb);
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = replay_inputs[0..if (positions != null) 2 else 1], .host = 0 });
+}
+
+/// The device's copy of `audio.whisperDeviceMelConstants`, per mel count,
+/// made once a process.
+var mel_constants: [2]std.atomic.Value(?[*]f32) = .{ .init(null), .init(null) };
+
+fn melConstants(n_mels: usize) ![]const f32 {
+    const audio = @import("../pipelines/audio.zig");
+    const bins = audio.WHISPER_N_FFT / 2 + 1;
+    const len = audio.WhisperPcmRows.blocks * 2 * bins * audio.WHISPER_HOP_LENGTH + n_mels * 2 * bins;
+    const slot = &mel_constants[
+        switch (n_mels) {
+            80 => 0,
+            128 => 1,
+            else => return error.InvalidInputShape,
+        }
+    ];
+    if (slot.load(.acquire)) |ready| return ready[0..len];
+    const made = try audio.whisperDeviceMelConstants(std.heap.page_allocator, @intCast(n_mels));
+    std.debug.assert(made.len == len);
+    if (slot.cmpxchgStrong(null, made.ptr, .release, .acquire)) |winner| {
+        std.heap.page_allocator.free(made);
+        return winner.?[0..len];
+    }
+    return made;
+}
+
+/// `value` broadcast to `shape`.
+fn scalarRows(cb: *const ComputeBackend, value: f32, shape: []const i64) !CT {
+    const one = try cb.fromFloat32Shape(&.{value}, &.{1});
+    defer cb.free(one);
+    return cb.primBroadcastInDim(one, shape, &.{}, &.{});
+}
+
+/// `max(x, floors)` elementwise, exactly (a selection, no arithmetic).
+/// Consumes `floors`.
+fn floorAt(cb: *const ComputeBackend, x: CT, floors: CT) !CT {
+    defer cb.free(floors);
+    const below = try cb.primLessThan(x, floors);
+    defer cb.free(below);
+    return cb.primWhereSelect(below, floors, x);
+}
+
+fn scaleBy(cb: *const ComputeBackend, x: CT, value: f32, shape: []const i64) !CT {
+    if (try cb.multiplyScalar(x, value)) |out| return out;
+    const factors = try scalarRows(cb, value, shape);
+    defer cb.free(factors);
+    return cb.multiply(x, factors);
+}
+
+fn offsetBy(cb: *const ComputeBackend, x: CT, value: f32, shape: []const i64) !CT {
+    if (try cb.addScalar(x, value)) |out| return out;
+    const offsets = try scalarRows(cb, value, shape);
+    defer cb.free(offsets);
+    return cb.add(x, offsets);
+}
+
+/// Whisper's log-mel features `[1, n_mels, frames]` from the PCM rows of
+/// `audio.whisperPcmRows`, as backend operators: the windowed DFT as one
+/// product per hop-wide tap block (frame `t` reads rows `t ..`), the power
+/// spectrum, the Slaney filterbank over both halves, log10 of the energies
+/// floored at 1e-10, the clip-wide maximum minus 8 as the floor, then
+/// `(x + 4) / 4` — `audio.whisperLogMelBlas`'s steps in its order.
+pub fn deviceLogMel(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: CT, frames: usize, n_mels: usize) !CT {
+    const audio = @import("../pipelines/audio.zig");
+    const hop: usize = audio.WHISPER_HOP_LENGTH;
+    const bins: usize = audio.WHISPER_N_FFT / 2 + 1;
+    const width = 2 * bins;
+    const constants = try melConstants(n_mels);
+    const block_len = width * hop;
+    var spectrum: ?CT = null;
+    defer if (spectrum) |tensor| cb.free(tensor);
+    for (0..audio.WhisperPcmRows.blocks) |block| {
+        const kernel = try cb.fromFloat32Shape(constants[block * block_len ..][0..block_len], &.{ @intCast(width), @intCast(hop) });
+        defer cb.free(kernel);
+        const taps = try cb.sliceRows2D(allocator, rows, block, frames, hop);
+        defer cb.free(taps);
+        const part = try cb.linearNoBias(taps, kernel, frames, hop, width);
+        if (spectrum) |sum| {
+            defer cb.free(part);
+            spectrum = try cb.add(sum, part);
+            cb.free(sum);
+        } else spectrum = part;
+    }
+    const power = try cb.multiply(spectrum.?, spectrum.?);
+    defer cb.free(power);
+    const filters = try cb.fromFloat32Shape(constants[audio.WhisperPcmRows.blocks * block_len ..][0 .. n_mels * width], &.{ @intCast(n_mels), @intCast(width) });
+    defer cb.free(filters);
+    const mel = try cb.linearNoBias(power, filters, frames, width, n_mels);
+    defer cb.free(mel);
+    const shape = [2]i64{ @intCast(frames), @intCast(n_mels) };
+    const guarded = (try cb.clampScalar(mel, 1e-10, null)) orelse try floorAt(cb, mel, try scalarRows(cb, 1e-10, &shape));
+    defer cb.free(guarded);
+    const natural = try cb.primLog(guarded);
+    defer cb.free(natural);
+    const decibels = try scaleBy(cb, natural, 1.0 / @log(@as(f32, 10.0)), &shape);
+    defer cb.free(decibels);
+    // The clip-wide maximum: per frame, then over the frames.
+    const frame_max = try cb.primReduceMax(decibels, &.{1}, &.{ @intCast(frames), @intCast(n_mels) });
+    defer cb.free(frame_max);
+    const flat_max = try cb.primReshape(frame_max, &.{@intCast(frames)});
+    defer cb.free(flat_max);
+    const clip_max = try cb.primReduceMax(flat_max, &.{0}, &.{@intCast(frames)});
+    defer cb.free(clip_max);
+    const flat_floor = try offsetBy(cb, clip_max, -8.0, &.{1});
+    defer cb.free(flat_floor);
+    const floors = try cb.primBroadcastInDim(flat_floor, &shape, &.{}, &.{});
+    const floored = try floorAt(cb, decibels, floors);
+    defer cb.free(floored);
+    const shifted = try offsetBy(cb, floored, 4.0, &shape);
+    defer cb.free(shifted);
+    const scaled = try scaleBy(cb, shifted, 0.25, &shape);
+    defer cb.free(scaled);
+    const mels_major = try cb.primTranspose(scaled, &.{ 1, 0 }, &.{ @intCast(frames), @intCast(n_mels) });
+    defer cb.free(mels_major);
+    return cb.primReshape(mels_major, &.{ 1, @intCast(n_mels), @intCast(frames) });
+}
+
 fn ForwardOutput(comptime resident: bool) type {
     return if (resident) CT else []f32;
 }
@@ -295,7 +467,7 @@ fn encoderForwardOutput(
             .fc1 = try fetcher.linear(layer, "fc1", &buf),
             .fc2 = try fetcher.linear(layer, "fc2", &buf),
         };
-        const normed = try stream.normalize(cb, w.self_ln, d_model, null);
+        const normed = try stream.normalize(cb, w.self_ln, d_model);
         defer cb.free(normed);
         const residual = stream.sum;
 
@@ -312,7 +484,7 @@ fn encoderForwardOutput(
         defer cb.free(attn_out);
         const projected = try w.o.apply(cb, attn_out, total, d_model, d_model);
         defer cb.free(projected);
-        const after_attn = try addNorm(cb, projected, residual, w.ffn_ln, d_model, null);
+        const after_attn = try addNorm(cb, projected, residual, w.ffn_ln, d_model);
         var after_attn_sum_live = true;
         defer if (after_attn_sum_live) cb.free(after_attn.sum);
         defer cb.free(after_attn.normed);
@@ -339,7 +511,7 @@ fn encoderForwardOutput(
         .w = try fetcher.fetch("model.encoder.layer_norm.weight"),
         .b = try fetcher.fetch("model.encoder.layer_norm.bias"),
     };
-    return stream.normalize(cb, final_ln, d_model, null);
+    return stream.normalize(cb, final_ln, d_model);
 }
 
 /// A 1-D convolution as im2col plus one dense linear over the backend's
@@ -673,38 +845,8 @@ fn getDecoderWeight(cb: *const ComputeBackend, layer: usize, suffix: []const u8,
 
 // --- Incremental decoding ---
 
-fn whisperMetalFramesEnabled() bool {
-    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_FRAMES");
-}
-
-/// Every Whisper geometry publishes its projections as model slots and packs
-/// its Q/K/V triples at load. What decides each slot is the provider: a
-/// weight it cannot alias from the checkpoint, a pack its cache has no room
-/// for, or a slot table that is full leaves that projection on the request.
-pub fn metalPackedPrefillEnabled() bool {
-    return whisperMetalFramesEnabled();
-}
-
 /// Layers a decoder frame encodes between hand-offs to the device.
-/// `ANTFLY_WHISPER_METAL_STREAM_LAYERS` overrides it; 0 keeps each frame
-/// whole until it is submitted.
-fn whisperMetalStreamLayers() usize {
-    const default_layers: usize = 2;
-    const value = platform.env.getenv("ANTFLY_WHISPER_METAL_STREAM_LAYERS") orelse return default_layers;
-    return std.fmt.parseInt(usize, value, 10) catch default_layers;
-}
-
-/// A pipelined decoder step leaves its frame running when it returns
-/// (`ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT=1` waits for it).
-fn whisperMetalDeferEncoderWait() bool {
-    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT");
-}
-
-/// `ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS=1` keeps the ordered
-/// one-row kernels in decoder frames.
-pub fn whisperMetalParallelRowKernels() bool {
-    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS");
-}
+const stream_layers_per_handoff: usize = 2;
 
 pub const DecoderHostNormScope = if (@import("build_options").enable_metal) ?@import("../ops/metal_compute.zig").MetalCompute.HostVisibleLayerNormScope else void;
 
@@ -712,11 +854,9 @@ pub const DecoderHostNormScope = if (@import("build_options").enable_metal) ?@im
 /// as the encoder's do. A private slot is filled by a blit the caller waits
 /// for, and the wait drains the open frame: a float16 checkpoint's prompt
 /// made its 97 slots that way, one wait each, and spent 35 of its 50 ms
-/// (large-v3) waiting. ANTFLY_WHISPER_METAL_DISABLE_DECODER_HOST_NORM_SLOTS=1
-/// keeps private slots.
+/// (large-v3) waiting.
 pub fn beginDecoderHostNormScope(cb: *const ComputeBackend) DecoderHostNormScope {
     if (comptime !@import("build_options").enable_metal) return {};
-    if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_DECODER_HOST_NORM_SLOTS")) return null;
     return @import("../ops/metal_compute.zig").MetalCompute.beginHostVisibleLayerNormScope(cb);
 }
 
@@ -725,96 +865,12 @@ pub fn endDecoderHostNormScope(scope: DecoderHostNormScope) void {
     if (scope) |value| value.deinit();
 }
 
-fn whisperMetalProfileEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_WHISPER_METAL_PROFILE");
-}
-
-/// Per-op GPU accounting for one decoder step, enabled with
-/// ANTFLY_WHISPER_METAL_PROFILE=1. Each mark flushes the open frame so the
-/// elapsed time attributes to the ops issued since the previous mark; it
-/// serializes the step and is for diagnosis only.
-const StepProfile = struct {
-    const Bucket = enum {
-        embed,
-        self_norm,
-        qkv,
-        kv_append,
-        self_attn,
-        self_out,
-        cross_norm_q,
-        cross_attn,
-        cross_out,
-        ffn_norm,
-        fc1,
-        gelu,
-        fc2,
-        final_norm,
-        lm_head,
-        readback,
-    };
-    enabled: bool,
-    frame_active: *bool,
-    last_ns: u64 = 0,
-    /// How many fused kernels the step used, to confirm the fast paths.
-    fused_qkv: u32 = 0,
-    fused_add_norm: u32 = 0,
-    /// K/V projections written straight into the cache slabs (no copy).
-    in_place_kv: u32 = 0,
-    device_choice: bool = false,
-    planned_scope: bool = false,
-    /// ANTFLY_WHISPER_METAL_HOST_PROFILE=1: the marks do not flush, so each
-    /// bucket is the host's time encoding its ops while the device runs.
-    host_only: bool = false,
-    totals: [std.enums.values(Bucket).len]u64 = @as([std.enums.values(Bucket).len]u64, @splat(0)),
-
-    fn start(self: *StepProfile) void {
-        if (self.enabled) self.last_ns = platform.time.monotonicNs();
-    }
-
-    fn mark(self: *StepProfile, cb: *const ComputeBackend, bucket: Bucket) void {
-        if (!self.enabled) return;
-        if (self.frame_active.* and !self.host_only) cb.decoderRuntimeFlushActiveFrame() catch {};
-        const now = platform.time.monotonicNs();
-        self.totals[@backingInt(bucket)] += now -| self.last_ns;
-        self.last_ns = now;
-    }
-
-    fn report(self: *const StepProfile, step: usize, rows: usize) void {
-        if (!self.enabled) return;
-        std.debug.print("whisper_metal_step host_only={} position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={}", .{ self.host_only, step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope });
-        for (std.enums.values(Bucket), 0..) |bucket, i| {
-            std.debug.print(" {s}={d}us", .{ @tagName(bucket), self.totals[i] / std.time.ns_per_us });
-        }
-        std.debug.print("\n", .{});
-    }
-};
-
 const Submission = @import("../execution/submission.zig").Scope;
-
-/// Host-side accounting of one decoder construction, enabled with
-/// ANTFLY_WHISPER_TRACE_SETUP=1. Each mark prints the time since the
-/// previous one; diagnosis only.
-pub const SetupTrace = struct {
-    enabled: bool,
-    last_ns: u64,
-
-    pub fn begin() SetupTrace {
-        const enabled = platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP");
-        return .{ .enabled = enabled, .last_ns = if (enabled) platform.time.monotonicNs() else 0 };
-    }
-
-    pub fn mark(self: *SetupTrace, comptime label: []const u8) void {
-        if (!self.enabled) return;
-        const now = platform.time.monotonicNs();
-        std.debug.print("whisper_setup: " ++ label ++ " us={d}\n", .{(now -| self.last_ns) / std.time.ns_per_us});
-        self.last_ns = now;
-    }
-};
 
 fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Submission {
     // Metal's decoder frames: a backend whose frames hold buffers until
     // submission. A plan's backend has no frames of its own.
-    if (!cb.traits().frames_hold_buffers or cb.vtable.regions.commands.beginFrame == null or !whisperMetalFramesEnabled()) return .{ .backend = cb };
+    if (!cb.traits().frames_hold_buffers or cb.vtable.regions.commands.beginFrame == null) return .{ .backend = cb };
     return Submission.beginDecoder(cb, regime, pipelined, planned_compute);
 }
 
@@ -1131,13 +1187,11 @@ pub const PreparedDecoderWeights = struct {
     /// A decode step reads every decoder projection once per token and is
     /// bound by the bytes it reads. A checkpoint whose weights are exact F16
     /// values (the released Whisper checkpoints are) is published at half the
-    /// bytes with unchanged results. ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER=1
-    /// keeps F32 slots. The self Q/K/V slots are half too: the planned step
+    /// bytes with unchanged results. The self Q/K/V slots are half too: the planned step
     /// projects Q/K/V through the same row kernels as every other slot. The
     /// cross K/V slots stay F32 (see `prepareModelScheduleSlots`).
     fn beginExactF16DecoderScope(cb: *const ComputeBackend) ExactF16DecoderScope {
         if (comptime !@import("build_options").enable_metal) return {};
-        if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER")) return null;
         return @import("../ops/metal_compute.zig").MetalCompute.beginExactF16LinearScope(cb);
     }
 
@@ -1172,10 +1226,9 @@ pub const PreparedDecoderWeights = struct {
             // resident memory the mapped slot does not cost (measured on
             // medium: 100 MB more peak), for a projection that runs once a
             // window.
-            const many_rows = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_CROSS_KV_MATRIX_PRODUCT");
             for ([_][]const u8{ "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
                 const linear = try fetcher.linear(layer, suffix, &name);
-                if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = width, .out_dim = width, .model_slot = .publish, .many_rows = many_rows })) == null) return count;
+                if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = width, .out_dim = width, .model_slot = .publish, .many_rows = true })) == null) return count;
                 count += 1;
             }
             const exact = beginExactF16DecoderScope(cb);
@@ -1248,9 +1301,7 @@ pub const PreparedDecoderWeights = struct {
     }
 
     fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize, model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot) !bool {
-        if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim, .model_slot = model_slot })) != null) return true;
-        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: no linear slot in={d} out={d} model_slot={s}\n", .{ in_dim, out_dim, @tagName(model_slot) });
-        return false;
+        return (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim, .model_slot = model_slot })) != null;
     }
 
     pub fn deinit(self: *PreparedDecoderWeights) void {
@@ -1281,34 +1332,21 @@ pub const DecodeCache = struct {
         v_self: ?CT = null,
     };
 
-    pub fn init(
-        cb: *const ComputeBackend,
-        allocator: std.mem.Allocator,
-        config: Config,
-        encoder_hidden: CT,
-        enc_seq: usize,
-    ) !DecodeCache {
-        _ = try CacheGeometry.init(config, enc_seq);
-        var prepared = try PreparedDecoderWeights.init(cb, allocator, config, false);
-        defer prepared.deinit();
-        return initPrepared(cb, allocator, config, encoder_hidden, enc_seq, &prepared);
-    }
-
-    /// `init` with the cross-attention K/V projections run as a keyed
-    /// forward of `plan`, the decoder's step plan over `cb`
-    /// (`decoderPlanOptions`): the encoder output and the weights enter it
-    /// as foreign tensors and the projections come back as `cb`'s tensors.
+    /// The cache over `encoder_hidden`, with the cross-attention K/V
+    /// projections run as a keyed forward of `plan`, the decoder's step plan
+    /// over `cb` (`decoderPlanOptions`): the encoder output and the weights
+    /// enter it as foreign tensors and the projections come back as `cb`'s
+    /// tensors.
     pub fn initPlanned(plan: *plan_mod.PlanCompute, cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize) !DecodeCache {
         _ = try CacheGeometry.init(config, enc_seq);
         var prepared = try PreparedDecoderWeights.init(cb, allocator, config, false);
         defer prepared.deinit();
-        return initWith(cb, allocator, config, encoder_hidden, enc_seq, &prepared, plan);
+        return initPrepared(plan, cb, allocator, config, encoder_hidden, enc_seq, &prepared);
     }
 
     /// Consumption is explicit: on error the caller still owns all cold weights.
-    /// Numerical encoder projections remain at the original execution boundary.
-    pub fn initPrepared(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights) !DecodeCache {
-        return initWith(cb, allocator, config, encoder_hidden, enc_seq, prepared, null);
+    pub fn initPrepared(plan: *plan_mod.PlanCompute, cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights) !DecodeCache {
+        return initWith(cb, allocator, config, encoder_hidden, enc_seq, prepared, plan);
     }
 
     fn crossLinears(prepared: *PreparedDecoderWeights, cb: *const ComputeBackend, layer: usize) !PreparedDecoderWeights.Cross {
@@ -1367,7 +1405,7 @@ pub const DecodeCache = struct {
         try plan.end();
     }
 
-    fn initWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights, plan: ?*plan_mod.PlanCompute) !DecodeCache {
+    fn initWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights, plan: *plan_mod.PlanCompute) !DecodeCache {
         try cb.checkExecutionControl();
         if (cb.ptr != prepared.backend.ptr or cb.vtable != prepared.backend.vtable or prepared.weights.layers.len != config.decoder_layers) return error.PreparedDecoderWeightOwnerChanged;
         const geometry = try CacheGeometry.init(config, enc_seq);
@@ -1384,29 +1422,23 @@ pub const DecodeCache = struct {
             }
             allocator.free(layers);
         }
-        // With a plan the projections run as one planned forward;
-        // `consumed` of them have moved into `layers`.
-        const planned: ?[]CT = if (plan) |active| try crossThroughPlan(active, cb, allocator, config, encoder_hidden, enc_seq, prepared) else null;
+        // The projections run as one planned forward; `consumed` of them
+        // have moved into `layers`.
+        const planned = try crossThroughPlan(plan, cb, allocator, config, encoder_hidden, enc_seq, prepared);
         var consumed: usize = 0;
-        defer if (planned) |values| {
-            for (values[consumed..]) |tensor| cb.free(tensor);
-            allocator.free(values);
-        };
+        defer {
+            for (planned[consumed..]) |tensor| cb.free(tensor);
+            allocator.free(planned);
+        }
         // The cross projections are one batched pass over the encoder
         // output; on Metal they share a single submission.
         var frame = try beginWhisperMetalFrame(cb, .prefill, false, false);
         errdefer frame.deinit();
         for (0..config.decoder_layers) |layer| {
             try cb.checkExecutionControl();
-            const projected_k, const projected_v = if (planned) |values| pair: {
-                consumed += 2;
-                break :pair .{ values[2 * layer], values[2 * layer + 1] };
-            } else pair: {
-                const cross = try crossLinears(prepared, cb, layer);
-                const k = try cross.k.apply(cb, encoder_hidden, enc_seq, d_model, d_model);
-                errdefer cb.free(k);
-                break :pair .{ k, try cross.v.apply(cb, encoder_hidden, enc_seq, d_model, d_model) };
-            };
+            const projected_k = planned[2 * layer];
+            const projected_v = planned[2 * layer + 1];
+            consumed += 2;
             // Every later step reads these from the device; keep them there
             // rather than re-uploading megabytes per layer per token.
             var k_cross = residentProjection(cb, projected_k) catch |err| {
@@ -1432,7 +1464,7 @@ pub const DecodeCache = struct {
         // Behind an encoder frame whose wait was deferred, hand the
         // projections over now: the device prepares their fresh destination
         // buffers while the encoder still runs.
-        if (frame.owns and whisperMetalDeferEncoderWait() and pipelinedStreamAhead()) {
+        if (frame.owns) {
             setStreamAhead(cb, true);
             cb.decoderRuntimeStreamFrame();
             setStreamAhead(cb, false);
@@ -1548,30 +1580,12 @@ pub const StepResult = union(enum) {
 };
 
 /// Encode-ahead decoding: step p+1 is encoded while step p runs, with the
-/// token chosen on the device. On its own this hides only the host encode;
-/// together with stream-ahead (below) it removes the host turnaround between
-/// tokens. `ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1` restores the
-/// synchronous step.
-fn whisperPipelinedDecodeEnabled() bool {
-    return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE");
-}
-
-/// A pipelined step is handed to the device as soon as it is encoded,
-/// behind the step still running, so the device goes from one token to the
-/// next without waiting for the host to collect the first.
-/// `ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD=1` holds each step until
-/// the host has awaited its predecessor.
-pub fn pipelinedStreamAhead() bool {
-    return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD");
-}
-
+/// token chosen on the device, and handed to the device as soon as it is
+/// encoded, behind the step still running, so the device goes from one
+/// token to the next without waiting for the host to collect the first.
 fn setStreamAhead(cb: *const ComputeBackend, enabled: bool) void {
     if (comptime !@import("build_options").enable_metal) return;
     @import("../ops/metal_compute.zig").MetalCompute.setFrameStreamAhead(cb, enabled);
-}
-
-fn pipelineTrace(comptime fmt: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: " ++ fmt ++ "\n", args);
 }
 
 /// Switch the backend into (or out of) pipelined decoding, where one step
@@ -1583,10 +1597,9 @@ pub fn setPipelinedDecode(cb: *const ComputeBackend, cache: *const DecodeCache, 
         setStreamAhead(cb, false);
         return cb.decoderRuntimeSetPipelinedFrames(false);
     }
-    if (cb.kind() != .metal or !whisperMetalFramesEnabled() or !whisperPipelinedDecodeEnabled()) return false;
-    if (!cache.preallocated() or whisperMetalProfileEnabled()) return false;
+    if (cb.kind() != .metal or !cache.preallocated()) return false;
     if (!cb.decoderRuntimeSetPipelinedFrames(true)) return false;
-    setStreamAhead(cb, pipelinedStreamAhead());
+    setStreamAhead(cb, true);
     return true;
 }
 
@@ -1737,11 +1750,11 @@ const ResidualStream = struct {
 
     /// Fold any pending output into the stream and return its normalized
     /// view. The caller owns the returned tensor.
-    fn normalize(self: *ResidualStream, cb: *const ComputeBackend, norm: Norm, dim: usize, profile: ?*StepProfile) !CT {
-        const pending = self.pending orelse return stepNorm(cb, profile, norm, self.sum, dim);
-        const pair = try addNorm(cb, pending, self.sum, norm, dim, profile);
-        stepRelease(cb, profile, pending);
-        stepRelease(cb, profile, self.sum);
+    fn normalize(self: *ResidualStream, cb: *const ComputeBackend, norm: Norm, dim: usize) !CT {
+        const pending = self.pending orelse return stepNorm(cb, norm, self.sum, dim);
+        const pair = try addNorm(cb, pending, self.sum, norm, dim);
+        stepRelease(cb, pending);
+        stepRelease(cb, self.sum);
         self.pending = null;
         self.sum = pair.sum;
         return pair.normed;
@@ -1761,20 +1774,16 @@ const AddNormPair = struct {
 
 /// `sum = a + b` and `normed = norm(sum)`, fused when the backend offers
 /// it. Neither input is consumed.
-fn stepRelease(cb: *const ComputeBackend, profile: ?*StepProfile, value: CT) void {
-    _ = profile;
+fn stepRelease(cb: *const ComputeBackend, value: CT) void {
     cb.free(value);
 }
-fn stepLinear(cb: *const ComputeBackend, profile: ?*StepProfile, value: Linear, input: CT, rows: usize, width: usize, out: usize) !CT {
-    _ = profile;
+fn stepLinear(cb: *const ComputeBackend, value: Linear, input: CT, rows: usize, width: usize, out: usize) !CT {
     return value.apply(cb, input, rows, width, out);
 }
-fn stepNorm(cb: *const ComputeBackend, profile: ?*StepProfile, value: Norm, input: CT, width: usize) !CT {
-    _ = profile;
+fn stepNorm(cb: *const ComputeBackend, value: Norm, input: CT, width: usize) !CT {
     return value.apply(cb, input, width);
 }
-fn stepAdd(cb: *const ComputeBackend, profile: ?*StepProfile, a: CT, b: CT) !CT {
-    _ = profile;
+fn stepAdd(cb: *const ComputeBackend, a: CT, b: CT) !CT {
     return cb.add(a, b);
 }
 
@@ -1794,28 +1803,24 @@ fn deviceLookup(cb: *const ComputeBackend, weight: CT, ids: []const i64, rows: u
     return cb.embeddingLookup(weight, ids, rows, width);
 }
 
-fn stepPrefix(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, live: usize, heads: usize, dim: usize) !CT {
-    _ = profile;
+fn stepPrefix(cb: *const ComputeBackend, q: CT, k: CT, v: CT, live: usize, heads: usize, dim: usize) !CT {
     return cb.crossAttention(q, k, v, null, 1, 1, live, heads, dim);
 }
 
-fn stepCausal(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, rows: usize, heads: usize, dim: usize) !CT {
-    _ = profile;
+fn stepCausal(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, dim: usize) !CT {
     return cb.causalSelfAttention(q, k, v, null, 1, rows, heads, dim);
 }
-fn stepCrossRows(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, rows: usize, keys: usize, heads: usize, dim: usize) !CT {
-    _ = profile;
+fn stepCrossRows(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, keys: usize, heads: usize, dim: usize) !CT {
     return cb.crossAttention(q, k, v, null, 1, rows, keys, heads, dim);
 }
 
-fn addNorm(cb: *const ComputeBackend, a: CT, b: CT, norm: Norm, dim: usize, profile: ?*StepProfile) !AddNormPair {
+fn addNorm(cb: *const ComputeBackend, a: CT, b: CT, norm: Norm, dim: usize) !AddNormPair {
     if (try cb.addLayerNormSum(a, b, norm.w, norm.b, dim, 1e-5)) |fused| {
-        if (profile) |prof| prof.fused_add_norm += 1;
         return .{ .sum = fused.sum, .normed = fused.normed };
     }
-    const sum = try stepAdd(cb, profile, a, b);
-    errdefer stepRelease(cb, profile, sum);
-    const normed = try stepNorm(cb, profile, norm, sum, dim);
+    const sum = try stepAdd(cb, a, b);
+    errdefer stepRelease(cb, sum);
+    const normed = try stepNorm(cb, norm, sum, dim);
     return .{ .sum = sum, .normed = normed };
 }
 
@@ -1842,29 +1847,19 @@ fn decodeBlockCached(
     errdefer frame.deinit();
     // The projections of a decoder frame take the kernels that spread one
     // input row over every SIMD group; the choice is made as each is encoded.
-    const parallel_rows = frame.owns and whisperMetalParallelRowKernels();
+    const parallel_rows = frame.owns;
     if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(true);
     defer if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(false);
-    if (pipelined and ((!frame.owns and !planned_pipelined) or n != 1)) {
-        pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
-        return error.UnsupportedOperation;
-    }
-    const host_profile = platform.env.getenvBool("ANTFLY_WHISPER_METAL_HOST_PROFILE");
-    var profile = StepProfile{ .enabled = frame.owns and !pipelined and (whisperMetalProfileEnabled() or host_profile), .frame_active = &frame.owns, .host_only = host_profile };
+    if (pipelined and ((!frame.owns and !planned_pipelined) or n != 1)) return error.UnsupportedOperation;
     const attend_to_cache = start != 0;
-    profile.planned_scope = frame.planned_compute;
-    profile.start();
 
     const device_token_slot: ?usize = if (pipelined) output.pipelined.device_token_slot else null;
-    const embedded = if (device_token_slot) |slot| device: {
-        const value = (try cb.embeddingLookupDeviceToken(weights.embed, slot, d_model)) orelse {
-            pipelineTrace("step declined: device token embedding (slot {d})", .{slot});
-            return error.UnsupportedOperation;
-        };
-        break :device value;
-    } else try deviceLookup(cb, weights.embed, tokens, n, d_model);
+    const embedded = if (device_token_slot) |slot|
+        (try cb.embeddingLookupDeviceToken(weights.embed, slot, d_model)) orelse return error.UnsupportedOperation
+    else
+        try deviceLookup(cb, weights.embed, tokens, n, d_model);
     var embedded_live = true;
-    defer if (embedded_live) stepRelease(cb, &profile, embedded);
+    defer if (embedded_live) stepRelease(cb, embedded);
 
     const pos_emb = pos: {
         // A decode step's position row without an index upload.
@@ -1875,19 +1870,18 @@ fn decodeBlockCached(
         for (ids, start..) |*id, position| id.* = @intCast(position);
         break :pos try deviceLookup(cb, weights.positions, ids, n, d_model);
     };
-    defer stepRelease(cb, &profile, pos_emb);
-    var stream = ResidualStream{ .sum = try stepAdd(cb, &profile, embedded, pos_emb) };
+    defer stepRelease(cb, pos_emb);
+    var stream = ResidualStream{ .sum = try stepAdd(cb, embedded, pos_emb) };
     defer stream.deinit(cb);
-    stepRelease(cb, &profile, embedded);
+    stepRelease(cb, embedded);
     embedded_live = false;
-    profile.mark(cb, .embed);
 
     // Hand the device each group of layers as it is encoded: a frame held
     // back until the whole step is encoded leaves the GPU idle meanwhile,
     // and an idle Apple GPU clocks down.
-    const stream_layers: usize = if (frame.owns and !pipelined and (!profile.enabled or profile.host_only)) whisperMetalStreamLayers() else 0;
+    const stream_layers: usize = if (frame.owns and !pipelined) stream_layers_per_handoff else 0;
     for (0..config.decoder_layers) |layer| {
-        try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache, &profile);
+        try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache);
         if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();
     }
 
@@ -1898,28 +1892,25 @@ fn decodeBlockCached(
         return .none;
     }
 
-    const normed = try stream.normalize(cb, weights.final_ln, d_model, &profile);
+    const normed = try stream.normalize(cb, weights.final_ln, d_model);
     var normed_live = true;
-    defer if (normed_live) stepRelease(cb, &profile, normed);
-    profile.mark(cb, .final_norm);
+    defer if (normed_live) stepRelease(cb, normed);
 
     // Only the last row feeds sampling; project it alone.
     const last_row = if (n == 1) normed else blk: {
         const row = try cb.sliceRows2D(allocator, normed, n - 1, 1, d_model);
-        stepRelease(cb, &profile, normed);
+        stepRelease(cb, normed);
         normed_live = false;
         break :blk row;
     };
-    defer if (n != 1) stepRelease(cb, &profile, last_row);
+    defer if (n != 1) stepRelease(cb, last_row);
 
-    const logits = try stepLinear(cb, &profile, .{ .w = weights.lm_head, .b = null }, last_row, 1, d_model, config.vocab_size);
-    defer stepRelease(cb, &profile, logits);
-    profile.mark(cb, .lm_head);
+    const logits = try stepLinear(cb, .{ .w = weights.lm_head, .b = null }, last_row, 1, d_model, config.vocab_size);
+    defer stepRelease(cb, logits);
 
     if (pipelined) {
         const request = output.pipelined;
         if (!try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
-            pipelineTrace("step declined: stats encode", .{});
             return error.UnsupportedOperation;
         }
         // A plan forward goes to the device when the plan ends.
@@ -1927,7 +1918,7 @@ fn decodeBlockCached(
         // The frame stays open; the caller submits it once the previous
         // step has been awaited (the backend keeps one frame in flight).
         // Its commands go to the device now.
-        if (pipelinedStreamAhead()) cb.decoderRuntimeStreamFrame();
+        cb.decoderRuntimeStreamFrame();
         try frame.handoff();
         return .encoded;
     }
@@ -1937,23 +1928,17 @@ fn decodeBlockCached(
             defer cb.free(stats_ct);
             try frame.finish();
             if (try readRowStats(cb, allocator, stats_ct)) |stats| {
-                profile.device_choice = true;
-                profile.mark(cb, .readback);
-                profile.report(start, n);
                 cache.positions += n;
                 return .{ .stats = stats };
             }
             // A non-finite row reads the logits, as the host oracle does.
             const result = try cb.toFloat32(logits, allocator);
-            profile.mark(cb, .readback);
-            profile.report(start, n);
             cache.positions += n;
             return .{ .logits = result };
         }
         if (request.planned and cb.vtable.encodeLogitsChoice != null) {
             if (try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
                 try frame.finish();
-                profile.device_choice = true;
                 cache.positions += n;
                 return .encoded;
             }
@@ -1964,9 +1949,6 @@ fn decodeBlockCached(
             try frame.finish();
             var stats: ops.WhisperLogitsStatsRaw = undefined;
             if (cb.whisperLogitsStatsRead(request.params.stats_slot, &stats)) {
-                profile.device_choice = true;
-                profile.mark(cb, .readback);
-                profile.report(start, n);
                 cache.positions += n;
                 return .{ .stats = stats };
             }
@@ -1974,10 +1956,233 @@ fn decodeBlockCached(
     }
     try frame.finish();
     const result = try cb.toFloat32(logits, allocator);
-    profile.mark(cb, .readback);
-    profile.report(start, n);
     cache.positions += n;
     return .{ .logits = result };
+}
+
+/// At most this many windows share one decode step.
+pub const max_batch_rows = 16;
+
+/// One window's row of a shared decode step: its next token and the
+/// statistics its own greedy step would ask for.
+pub const BatchRow = struct {
+    cache: *DecodeCache,
+    token: i64,
+    request: StatsRequest,
+};
+
+/// Whether `request` is a choice a shared step makes: a greedy one whose
+/// statistics the device computes from the logits row.
+pub fn batchable(cache: *const DecodeCache, config: Config, request: *const StatsRequest) bool {
+    return cache.preallocated() and cache.positions != 0 and cache.positions < cache.capacity and cache.positions < config.max_target_positions and
+        request.params.mode == 0 and request.params.reserved == 0 and request.suppress.len == request.params.suppress_count;
+}
+
+/// One decode step of several windows: row b feeds `rows[b].token` at
+/// `rows[b].cache.positions` and gets what a one-row greedy step with
+/// `rows[b].request` gets (`decodeBlockCached`). The projections, norms and
+/// the FFN take every row in one call; each row's attention runs over its
+/// own window's caches (`decodeAttentionRows`) through the calls its own
+/// step makes. On success every cache advances one position and `out[b]`
+/// holds row b's statistics, or its logits row (the caller's) where the
+/// backend computes no statistics or the row is not finite. On failure no
+/// position moved, and a rerun rewrites the same cache rows.
+pub fn decodeRowsCached(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, rows: []const BatchRow, out: []StepResult) !void {
+    const n = rows.len;
+    if (n == 0 or n > max_batch_rows or out.len != n) return error.InvalidInputShape;
+    const d_model = config.d_model;
+    const vocab = config.vocab_size;
+    var ids: [max_batch_rows]i64 = undefined;
+    var positions: [max_batch_rows]i64 = undefined;
+    for (rows, 0..) |row, b| {
+        if (!batchable(row.cache, config, &row.request)) return error.UnsupportedOperation;
+        if (row.cache.layers.len != config.decoder_layers) return error.InvalidInputShape;
+        ids[b] = row.token;
+        positions[b] = @intCast(row.cache.positions);
+    }
+    const weights = &rows[0].cache.weights;
+
+    var frame = try beginWhisperMetalFrame(cb, .decode, false, true);
+    errdefer frame.deinit();
+    const parallel_rows = frame.owns;
+    if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(true);
+    defer if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(false);
+
+    const embedded = try deviceLookup(cb, weights.embed, ids[0..n], n, d_model);
+    var embedded_live = true;
+    defer if (embedded_live) cb.free(embedded);
+    const pos_emb = try deviceLookup(cb, weights.positions, positions[0..n], n, d_model);
+    defer cb.free(pos_emb);
+    var stream = ResidualStream{ .sum = try cb.add(embedded, pos_emb) };
+    defer stream.deinit(cb);
+    cb.free(embedded);
+    embedded_live = false;
+
+    const stream_layers: usize = if (frame.owns) stream_layers_per_handoff else 0;
+    for (0..config.decoder_layers) |layer| {
+        try decoderRowsLayer(cb, allocator, config, &stream, rows, layer);
+        if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();
+    }
+
+    const normed = try stream.normalize(cb, weights.final_ln, d_model);
+    defer cb.free(normed);
+    const logits = try (Linear{ .w = weights.lm_head, .b = null }).apply(cb, normed, n, d_model, vocab);
+    defer cb.free(logits);
+
+    // Each row's choice statistics on the device where the backend has
+    // them; otherwise its logits row comes back, as a one-row step's does.
+    var row_logits: [max_batch_rows]CT = undefined;
+    var row_stats: [max_batch_rows]?CT = @splat(null);
+    var made: usize = 0;
+    defer for (row_logits[0..made], row_stats[0..made]) |row, stats| {
+        if (stats) |tensor| cb.free(tensor);
+        cb.free(row);
+    };
+    for (rows, 0..) |row, b| {
+        row_logits[b] = try cb.sliceRows2D(allocator, logits, b, 1, vocab);
+        made += 1;
+        row_stats[b] = try encodeRowStats(cb, allocator, row_logits[b], &row.request);
+    }
+    try frame.finish();
+
+    var filled: usize = 0;
+    errdefer for (out[0..filled]) |result| if (result == .logits) allocator.free(result.logits);
+    for (0..n) |b| {
+        const stats = if (row_stats[b]) |tensor| try readRowStats(cb, allocator, tensor) else null;
+        // A non-finite row reads the logits, as the host oracle does.
+        out[b] = if (stats) |values| .{ .stats = values } else .{ .logits = try cb.toFloat32(row_logits[b], allocator) };
+        filled += 1;
+    }
+    for (rows) |row| row.cache.positions += 1;
+}
+
+/// `decodeRowsCached` as a keyed forward of `plan` (`decoderPlanOptions`).
+/// One plan per row count and set of choices; the rows' positions reach the
+/// backend as host slices (`decodeAttentionRows`, the position lookup), so
+/// one recording guides every step of those rows.
+pub fn plannedRowsCached(plan: *plan_mod.PlanCompute, cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, rows: []const BatchRow, out: []StepResult) !void {
+    if (rows.len == 0 or rows.len > max_batch_rows) return error.InvalidInputShape;
+    var forward = plan.backend();
+    forward.execution_control = cb.execution_control;
+    var choices = std.hash.Wyhash.init(0);
+    for (rows) |row| {
+        const params = row.request.params;
+        for ([_]u32{ params.suppress_count, params.probe_id, params.ts_begin, params.mode }) |value| choices.update(std.mem.asBytes(&value));
+    }
+    const key = plan_mod.key("whisper-rows", &.{ rows.len, choices.final() });
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.beginDynamic(key, &.{});
+        decodeRowsCached(&forward, allocator, config, rows, out) catch |err| {
+            plan.abandon();
+            if (err == error.PlanDiverged and attempt == 0) continue;
+            return err;
+        };
+        plan.end() catch |err| {
+            for (out) |result| if (result == .logits) allocator.free(result.logits);
+            for (rows) |row| row.cache.positions -= 1;
+            if (err == error.PlanDiverged and attempt == 0) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+/// One decoder layer over every row of a shared step, as `decoderBlockCached`
+/// is for one row.
+fn decoderRowsLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, stream: *ResidualStream, rows: []const BatchRow, layer: usize) !void {
+    const n = rows.len;
+    const d_model = config.d_model;
+    const heads = config.decoder_attention_heads;
+    const head_dim = config.decoderHeadDim();
+    const ffn_dim = config.decoder_ffn_dim;
+    const w = &rows[0].cache.weights.layers[layer];
+    var caches: [4][max_batch_rows]CT = undefined;
+    var self_lengths: [max_batch_rows]usize = undefined;
+    var cross_lengths: [max_batch_rows]usize = undefined;
+    for (rows, 0..) |row, b| {
+        const entry = row.cache.layers[layer];
+        caches[0][b] = entry.k_self orelse return error.InvalidInputShape;
+        caches[1][b] = entry.v_self orelse return error.InvalidInputShape;
+        caches[2][b] = entry.k_cross;
+        caches[3][b] = entry.v_cross;
+        self_lengths[b] = row.cache.positions + 1;
+        cross_lengths[b] = row.cache.enc_seq;
+    }
+
+    // --- Causal self-attention, each row over its own cache ---
+    const normed = try stream.normalize(cb, w.self_ln, d_model);
+    defer cb.free(normed);
+    const hidden = stream.sum;
+    const q = try w.q.apply(cb, normed, n, d_model, d_model);
+    defer cb.free(q);
+    const k = try w.k.apply(cb, normed, n, d_model, d_model);
+    defer cb.free(k);
+    const v = try w.v.apply(cb, normed, n, d_model, d_model);
+    defer cb.free(v);
+    const self_attn = try cb.decodeAttentionRows(allocator, q, k, v, caches[0][0..n], caches[1][0..n], self_lengths[0..n], heads, head_dim);
+    defer cb.free(self_attn);
+    const self_proj = try w.o.apply(cb, self_attn, n, d_model, d_model);
+    defer cb.free(self_proj);
+    const after_self = try addNorm(cb, self_proj, hidden, w.cross_ln, d_model);
+    defer cb.free(after_self.sum);
+    defer cb.free(after_self.normed);
+
+    // --- Cross-attention, each row over its own window's encoder keys ---
+    const q_cross = try w.cross_q.apply(cb, after_self.normed, n, d_model, d_model);
+    defer cb.free(q_cross);
+    const cross_attn = try cb.decodeAttentionRows(allocator, q_cross, null, null, caches[2][0..n], caches[3][0..n], cross_lengths[0..n], heads, head_dim);
+    defer cb.free(cross_attn);
+    const cross_proj = try w.cross_o.apply(cb, cross_attn, n, d_model, d_model);
+    defer cb.free(cross_proj);
+    const after_cross = try addNorm(cb, cross_proj, after_self.sum, w.ffn_ln, d_model);
+    var after_cross_sum_live = true;
+    defer if (after_cross_sum_live) cb.free(after_cross.sum);
+    defer cb.free(after_cross.normed);
+
+    // --- FFN ---
+    const activated = try rowsLinearGelu(cb, allocator, w.fc1, after_cross.normed, n, d_model, ffn_dim);
+    defer cb.free(activated);
+    const fc2_out = try w.fc2.apply(cb, activated, n, ffn_dim, d_model);
+
+    cb.free(stream.sum);
+    stream.sum = after_cross.sum;
+    after_cross_sum_live = false;
+    stream.pending = fc2_out;
+}
+
+/// The FFN's first projection and GELU over a shared step's rows, as each
+/// row's own step computes them. Where a one-row step takes the GELU in the
+/// projection's store and a wider call cannot (Metal), each row projects on
+/// its own, so its activations are the bits its own step gets.
+fn rowsLinearGelu(cb: *const ComputeBackend, allocator: std.mem.Allocator, fc1: Linear, input: CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+    const bias = fc1.b orelse {
+        const projected = try fc1.apply(cb, input, rows, in_dim, out_dim);
+        defer cb.free(projected);
+        return cb.gelu(projected);
+    };
+    if (cb.kind() == .cuda) {
+        if (try cb.linearGelu(input, fc1.w, bias, rows, in_dim, out_dim)) |fused| return fused;
+    } else if (cb.kind() == .metal) {
+        var joined: ?CT = null;
+        errdefer if (joined) |tensor| cb.free(tensor);
+        for (0..rows) |row| {
+            const one = try cb.sliceRows2D(allocator, input, row, 1, in_dim);
+            defer cb.free(one);
+            const activated = (try cb.linearGelu(one, fc1.w, bias, 1, in_dim, out_dim)) orelse break;
+            if (joined) |previous| {
+                defer cb.free(activated);
+                const both = try cb.concatRows2D(allocator, previous, activated, row, 1, out_dim);
+                cb.free(previous);
+                joined = both;
+            } else joined = activated;
+        } else return joined.?;
+        if (joined) |partial| cb.free(partial);
+        joined = null;
+    }
+    const projected = try fc1.apply(cb, input, rows, in_dim, out_dim);
+    defer cb.free(projected);
+    return cb.gelu(projected);
 }
 
 /// The step's choice statistics as a device tensor (`rowSelectionStats`):
@@ -2055,12 +2260,12 @@ const Projections = struct {
     wrote_cache_banks: bool = false,
 };
 
-fn projectQkv(cb: *const ComputeBackend, w: *const LayerWeights, normed: CT, rows: usize, d_model: usize, profile: *StepProfile) !Projections {
-    const q = try stepLinear(cb, profile, w.q, normed, rows, d_model, d_model);
-    errdefer stepRelease(cb, profile, q);
-    const k = try stepLinear(cb, profile, w.k, normed, rows, d_model, d_model);
-    errdefer stepRelease(cb, profile, k);
-    const v = try stepLinear(cb, profile, w.v, normed, rows, d_model, d_model);
+fn projectQkv(cb: *const ComputeBackend, w: *const LayerWeights, normed: CT, rows: usize, d_model: usize) !Projections {
+    const q = try stepLinear(cb, w.q, normed, rows, d_model, d_model);
+    errdefer stepRelease(cb, q);
+    const k = try stepLinear(cb, w.k, normed, rows, d_model, d_model);
+    errdefer stepRelease(cb, k);
+    const v = try stepLinear(cb, w.v, normed, rows, d_model, d_model);
     return .{ .q = q, .k = k, .v = v };
 }
 
@@ -2078,7 +2283,6 @@ fn decoderBlockCached(
     dec_seq: usize,
     start: usize,
     attend_to_cache: bool,
-    profile: *StepProfile,
 ) !void {
     const d_model = config.d_model;
     const num_heads = config.decoder_attention_heads;
@@ -2087,10 +2291,9 @@ fn decoderBlockCached(
     const total = start + dec_seq;
 
     // --- Causal self-attention against the cache ---
-    const normed = try stream.normalize(cb, w.self_ln, d_model, profile);
-    defer stepRelease(cb, profile, normed);
+    const normed = try stream.normalize(cb, w.self_ln, d_model);
+    defer stepRelease(cb, normed);
     const hidden = stream.sum;
-    profile.mark(cb, .self_norm);
 
     // With a resident slab and prepared slots, K and V are projected
     // straight into their cache rows (one fused dispatch for a single token,
@@ -2120,8 +2323,6 @@ fn decoderBlockCached(
         }, row.position)) |q| {
             proj = .{ .q = q, .k = row.keys, .v = row.values, .wrote_cache_banks = true };
             in_place = true;
-            profile.fused_qkv += 1;
-            profile.in_place_kv += 1;
         }
     }
     // A prompt block's rows the same way: K and V straight into their cache
@@ -2143,29 +2344,26 @@ fn decoderBlockCached(
             .in_dim = d_model,
             .out_dim = d_model,
         }, start)) |q| {
-            errdefer stepRelease(cb, profile, q);
+            errdefer stepRelease(cb, q);
             const k_view = try cb.sliceRows2D(allocator, keys, start, dec_seq, d_model);
-            errdefer stepRelease(cb, profile, k_view);
+            errdefer stepRelease(cb, k_view);
             const v_view = try cb.sliceRows2D(allocator, values, start, dec_seq, d_model);
             proj = .{ .q = q, .k = k_view, .v = v_view };
             in_place = true;
-            profile.fused_qkv += 1;
-            profile.in_place_kv += 1;
         }
     }
     if (!in_place) {
-        proj = try projectQkv(cb, w, normed, dec_seq, d_model, profile);
+        proj = try projectQkv(cb, w, normed, dec_seq, d_model);
         in_place = proj.wrote_cache_banks;
     }
     var kv_consumed = proj.wrote_cache_banks;
     defer {
-        stepRelease(cb, profile, proj.q);
+        stepRelease(cb, proj.q);
         if (!kv_consumed) {
-            stepRelease(cb, profile, proj.k);
-            stepRelease(cb, profile, proj.v);
+            stepRelease(cb, proj.k);
+            stepRelease(cb, proj.v);
         }
     }
-    profile.mark(cb, .qkv);
 
     var self_attn: CT = undefined;
     if (!attend_to_cache) {
@@ -2176,9 +2374,8 @@ fn decoderBlockCached(
                 _ = try appendSelfCache(cb, allocator, cache, &layer_cache.k_self, proj.k, start, dec_seq, d_model, true);
                 _ = try appendSelfCache(cb, allocator, cache, &layer_cache.v_self, proj.v, start, dec_seq, d_model, true);
             }
-            profile.mark(cb, .kv_append);
         }
-        self_attn = try stepCausal(cb, profile, proj.q, proj.k, proj.v, dec_seq, num_heads, head_dim);
+        self_attn = try stepCausal(cb, proj.q, proj.k, proj.v, dec_seq, num_heads, head_dim);
         if (!cache.preallocated()) {
             layer_cache.k_self = proj.k;
             layer_cache.v_self = proj.v;
@@ -2190,68 +2387,58 @@ fn decoderBlockCached(
             CachedRows{ .tensor = try cb.sliceRows2D(allocator, layer_cache.k_self.?, 0, total, d_model), .owned_view = true }
         else
             try appendSelfCache(cb, allocator, cache, &layer_cache.k_self, proj.k, start, dec_seq, d_model, false);
-        defer if (k_rows.owned_view) stepRelease(cb, profile, k_rows.tensor);
+        defer if (k_rows.owned_view) stepRelease(cb, k_rows.tensor);
         const v_rows = if (in_place)
             CachedRows{ .tensor = try cb.sliceRows2D(allocator, layer_cache.v_self.?, 0, total, d_model), .owned_view = true }
         else
             try appendSelfCache(cb, allocator, cache, &layer_cache.v_self, proj.v, start, dec_seq, d_model, false);
-        defer if (v_rows.owned_view) stepRelease(cb, profile, v_rows.tensor);
-        profile.mark(cb, .kv_append);
+        defer if (v_rows.owned_view) stepRelease(cb, v_rows.tensor);
         std.debug.assert(dec_seq == 1);
-        self_attn = try stepPrefix(cb, profile, proj.q, k_rows.tensor, v_rows.tensor, total, num_heads, head_dim);
+        self_attn = try stepPrefix(cb, proj.q, k_rows.tensor, v_rows.tensor, total, num_heads, head_dim);
     }
-    defer stepRelease(cb, profile, self_attn);
-    profile.mark(cb, .self_attn);
+    defer stepRelease(cb, self_attn);
 
-    const self_proj = try stepLinear(cb, profile, w.o, self_attn, dec_seq, d_model, d_model);
-    defer stepRelease(cb, profile, self_proj);
+    const self_proj = try stepLinear(cb, w.o, self_attn, dec_seq, d_model, d_model);
+    defer stepRelease(cb, self_proj);
     // Residual add fused into the next layer norm.
-    const after_self = try addNorm(cb, self_proj, hidden, w.cross_ln, d_model, profile);
-    defer stepRelease(cb, profile, after_self.sum);
-    defer stepRelease(cb, profile, after_self.normed);
-    profile.mark(cb, .self_out);
+    const after_self = try addNorm(cb, self_proj, hidden, w.cross_ln, d_model);
+    defer stepRelease(cb, after_self.sum);
+    defer stepRelease(cb, after_self.normed);
 
     // --- Cross-attention against the cached encoder projections ---
-    const Q_cross = try stepLinear(cb, profile, w.cross_q, after_self.normed, dec_seq, d_model, d_model);
-    defer stepRelease(cb, profile, Q_cross);
-    profile.mark(cb, .cross_norm_q);
-    const cross_attn = if (dec_seq == 1) try stepPrefix(cb, profile, Q_cross, layer_cache.k_cross, layer_cache.v_cross, cache.enc_seq, num_heads, head_dim) else try stepCrossRows(cb, profile, Q_cross, layer_cache.k_cross, layer_cache.v_cross, dec_seq, cache.enc_seq, num_heads, head_dim);
-    defer stepRelease(cb, profile, cross_attn);
-    profile.mark(cb, .cross_attn);
-    const cross_proj = try stepLinear(cb, profile, w.cross_o, cross_attn, dec_seq, d_model, d_model);
-    defer stepRelease(cb, profile, cross_proj);
-    const after_cross = try addNorm(cb, cross_proj, after_self.sum, w.ffn_ln, d_model, profile);
+    const Q_cross = try stepLinear(cb, w.cross_q, after_self.normed, dec_seq, d_model, d_model);
+    defer stepRelease(cb, Q_cross);
+    const cross_attn = if (dec_seq == 1) try stepPrefix(cb, Q_cross, layer_cache.k_cross, layer_cache.v_cross, cache.enc_seq, num_heads, head_dim) else try stepCrossRows(cb, Q_cross, layer_cache.k_cross, layer_cache.v_cross, dec_seq, cache.enc_seq, num_heads, head_dim);
+    defer stepRelease(cb, cross_attn);
+    const cross_proj = try stepLinear(cb, w.cross_o, cross_attn, dec_seq, d_model, d_model);
+    defer stepRelease(cb, cross_proj);
+    const after_cross = try addNorm(cb, cross_proj, after_self.sum, w.ffn_ln, d_model);
     var after_cross_sum_live = true;
-    defer if (after_cross_sum_live) stepRelease(cb, profile, after_cross.sum);
-    defer stepRelease(cb, profile, after_cross.normed);
-    profile.mark(cb, .cross_out);
+    defer if (after_cross_sum_live) stepRelease(cb, after_cross.sum);
+    defer stepRelease(cb, after_cross.normed);
 
     // --- FFN ---
     var fc1_out: ?CT = null;
-    defer if (fc1_out) |tensor| stepRelease(cb, profile, tensor);
+    defer if (fc1_out) |tensor| stepRelease(cb, tensor);
     const activated = activation: {
         // A Metal step's one row through a float16 slot takes the GELU in
         // the projection's store (null keeps the two kernels).
         if (cb.kind() == .cuda or (cb.kind() == .metal and dec_seq == 1)) {
             if (w.fc1.b) |bias| {
                 if (try cb.linearGelu(after_cross.normed, w.fc1.w, bias, dec_seq, d_model, ffn_dim)) |fused| {
-                    profile.mark(cb, .fc1);
                     break :activation fused;
                 }
             }
         }
-        fc1_out = try stepLinear(cb, profile, w.fc1, after_cross.normed, dec_seq, d_model, ffn_dim);
-        profile.mark(cb, .fc1);
+        fc1_out = try stepLinear(cb, w.fc1, after_cross.normed, dec_seq, d_model, ffn_dim);
         break :activation try cb.gelu(fc1_out.?);
     };
-    defer stepRelease(cb, profile, activated);
-    profile.mark(cb, .gelu);
-    const fc2_out = try stepLinear(cb, profile, w.fc2, activated, dec_seq, ffn_dim, d_model);
-    profile.mark(cb, .fc2);
+    defer stepRelease(cb, activated);
+    const fc2_out = try stepLinear(cb, w.fc2, activated, dec_seq, ffn_dim, d_model);
 
     // Hand the residual pair to the stream: the add happens inside the next
     // layer norm (or the final one).
-    stepRelease(cb, profile, stream.sum);
+    stepRelease(cb, stream.sum);
     stream.sum = after_cross.sum;
     after_cross_sum_live = false;
     stream.pending = fc2_out;
@@ -2276,12 +2463,12 @@ fn checkIncrementalResidentEncoder(cb: ComputeBackend, reference: ComputeBackend
     const encoded = try encoderForwardTensor(&cb, a, config, mel, 1, 4);
     defer cb.free(encoded);
     try held.expectUnchanged(cb);
-    var cache = try DecodeCache.init(&cb, a, config, encoded, 2);
+    var cache = try fixture.plannedCache(&cb, a, config, encoded, 2);
     defer cache.deinit(&cb);
     try held.expectUnchanged(cb);
     const reference_ct = try reference.fromFloat32Shape(host, &.{ 2, 4 });
     defer reference.free(reference_ct);
-    var expected_cache = try DecodeCache.init(&reference, a, config, reference_ct, 2);
+    var expected_cache = try fixture.plannedCache(&reference, a, config, reference_ct, 2);
     defer expected_cache.deinit(&reference);
     const actual_first = try decoderStepCachedLogits(&cb, a, config, &.{ 0, 1 }, &cache);
     defer a.free(actual_first);
@@ -2454,7 +2641,7 @@ test "CUDA Whisper decode steps through a plan with the legacy cross schedule ma
     try checkCudaPlannedWhisperSteps(.legacy);
 }
 
-test "Whisper cross-attention projections through the decoder plan match the direct cache" {
+test "Whisper cross-attention projections through the decoder plan match a host oracle" {
     try built_architectures.skipUnless(.whisper);
     const native = @import("../ops/native_compute.zig");
     const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
@@ -2466,24 +2653,38 @@ test "Whisper cross-attention projections through the decoder plan match the dir
     defer compute.deinit();
     const cb = compute.computeBackend();
     const config = fixture.config;
+    const width = config.d_model;
+    const rows = 2;
     const encoder = [_]f32{ 0.2, 0.5, -0.1, 0.4, 0.3, -0.2, 0.7, 0.1 };
-    const operand = try fixture.encoderOperand(&cb, &encoder, 2, config.d_model);
+    const operand = try fixture.encoderOperand(&cb, &encoder, rows, width);
     defer cb.free(operand);
-    var direct = try DecodeCache.init(&cb, a, config, operand, 2);
-    defer direct.deinit(&cb);
     const plan = try plan_mod.PlanCompute.create(a, cb, decoderPlanOptions(&cb));
     defer plan.destroy();
     // The first request records the projections, the second replays them.
     for (0..2) |_| {
-        var planned = try DecodeCache.initPlanned(plan, &cb, a, config, operand, 2);
+        var planned = try DecodeCache.initPlanned(plan, &cb, a, config, operand, rows);
         defer planned.deinit(&cb);
-        for (direct.layers, planned.layers) |want, got| {
-            inline for (.{ "k_cross", "v_cross" }) |field| {
-                const expected = try cb.toFloat32(@field(want, field), a);
-                defer a.free(expected);
-                const actual = try cb.toFloat32(@field(got, field), a);
+        for (planned.layers, 0..) |got, layer| {
+            inline for (.{ .{ "k_cross", "k_proj" }, .{ "v_cross", "v_proj" } }) |pair| {
+                // Each projected row is the encoder row times the weight's
+                // transpose plus the bias, summed in f64 on the host.
+                var name: [256]u8 = undefined;
+                const weight_ct = try getDecoderWeight(&cb, layer, "encoder_attn." ++ pair[1] ++ ".weight", &name);
+                defer cb.free(weight_ct);
+                const weight = try cb.toFloat32(weight_ct, a);
+                defer a.free(weight);
+                const bias_ct = try getDecoderWeight(&cb, layer, "encoder_attn." ++ pair[1] ++ ".bias", &name);
+                defer cb.free(bias_ct);
+                const bias = try cb.toFloat32(bias_ct, a);
+                defer a.free(bias);
+                const actual = try cb.toFloat32(@field(got, pair[0]), a);
                 defer a.free(actual);
-                try std.testing.expectEqualSlices(f32, expected, actual);
+                try std.testing.expectEqual(rows * width, actual.len);
+                for (0..rows) |row| for (0..width) |out| {
+                    var sum: f64 = bias[out];
+                    for (0..width) |in| sum += @as(f64, encoder[row * width + in]) * weight[out * width + in];
+                    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), actual[row * width + out], 1e-6);
+                };
             }
         }
     }
@@ -2519,7 +2720,7 @@ fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zi
     for (&encoder, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 41)) - 20)) / 23;
     const operand = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&encoder, &.{ 1, rows, 128 }));
     defer cb.free(operand);
-    var eager_cache = try DecodeCache.init(&cb, a, config, operand, rows);
+    var eager_cache = try @import("../execution/testing/incremental_encoder_decoder.zig").plannedCache(&cb, a, config, operand, rows);
     defer eager_cache.deinit(&cb);
     const plan = try plan_mod.PlanCompute.create(a, cb, decoderPlanOptions(&cb));
     defer plan.destroy();
@@ -2568,6 +2769,173 @@ fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zi
     const parted = @import("../ops/cuda/plan_arena.zig").divergence(compute);
     if (parted.first) |first| std.debug.print("arena divergence: {any}\n", .{first});
     try std.testing.expectEqual(@as(u64, 0), parted.count);
+}
+
+/// Three windows decoding together through `plannedRowsCached`, at
+/// different positions, against each window's own planned steps: every
+/// row's statistics (or logits, where the backend has no device statistics)
+/// are its own step's within 1e-5, and its choice is the same.
+fn checkRowsMatchSingleSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
+    const timestamps = @import("../pipelines/whisper_timestamps.zig");
+    const config = hd64_config;
+    const windows = 3;
+    const enc_rows = 40;
+    var alone: [windows]DecodeCache = undefined;
+    var shared: [windows]DecodeCache = undefined;
+    var made: usize = 0;
+    defer for (alone[0..made], shared[0..made]) |*one, *other| {
+        one.deinit(&cb);
+        other.deinit(&cb);
+    };
+    for (0..windows) |window| {
+        var encoder: [enc_rows * 128]f32 = undefined;
+        for (&encoder, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * (37 + 6 * window)) % 41)) - 20)) / 23;
+        const operand = try fixture.encoderOperand(&cb, &encoder, enc_rows, config.d_model);
+        defer cb.free(operand);
+        alone[window] = try fixture.plannedCache(&cb, a, config, operand, enc_rows);
+        shared[window] = fixture.plannedCache(&cb, a, config, operand, enc_rows) catch |err| {
+            alone[window].deinit(&cb);
+            return err;
+        };
+        made += 1;
+        if (!alone[window].preallocated()) return error.SkipZigTest;
+    }
+    const single = try plan_mod.PlanCompute.create(a, cb, decoderPlanOptions(&cb));
+    defer single.destroy();
+    const batch = try plan_mod.PlanCompute.create(a, cb, decoderPlanOptions(&cb));
+    defer batch.destroy();
+    const suppress = [_]i32{ 3, 17 };
+    const request = StatsRequest{ .params = .{ .out_dim = 64, .suppress_count = suppress.len, .ts_begin = 64, .text_allowed = 1, .ts_min = 64, .ts_max = 64, .eot = 63, .probe_id = 64 }, .suppress = &suppress };
+    // Prompts of different lengths put the windows at different positions.
+    const prompts = [windows][]const i64{ &.{ 1, 2 }, &.{ 1, 2, 4 }, &.{ 5, 1, 2, 7 } };
+    var tokens: [windows]i64 = undefined;
+    for (0..windows) |window| {
+        for ([_]*DecodeCache{ &alone[window], &shared[window] }) |cache| {
+            const result = try plannedStepCached(single, &cb, a, config, prompts[window], cache, .{ .logits = {} }, null);
+            a.free(result.logits);
+        }
+        tokens[window] = @intCast(5 + window);
+    }
+    for (0..10) |_| {
+        var rows: [windows]BatchRow = undefined;
+        for (&rows, 0..) |*row, window| row.* = .{ .cache = &shared[window], .token = tokens[window], .request = request };
+        var got: [windows]StepResult = undefined;
+        try plannedRowsCached(batch, &cb, a, config, &rows, &got);
+        defer for (got) |result| if (result == .logits) a.free(result.logits);
+        for (0..windows) |window| {
+            const want = try plannedStepCached(single, &cb, a, config, &.{tokens[window]}, &alone[window], .{ .stats = request }, null);
+            defer if (want == .logits) a.free(want.logits);
+            try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got[window]));
+            switch (want) {
+                .stats => |values| {
+                    // The same choice; the sums within 1e-5 (a wide
+                    // projection's sums are not always a one-row kernel's
+                    // bits).
+                    for (values, got[window].stats) |x, y| {
+                        // Unused slots hold NaN in both.
+                        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+                        try std.testing.expectApproxEqAbs(x, y, 1e-5 * @max(1.0, @abs(x)));
+                    }
+                    tokens[window] = @intCast(@min(62, timestamps.statsId(&values, timestamps.stats_raw_id) orelse 0));
+                },
+                .logits => |values| {
+                    for (values, got[window].logits) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5 * @max(1.0, @abs(x)));
+                    tokens[window] = @intCast(@min(62, std.mem.indexOfMax(f32, values)));
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            try std.testing.expectEqual(alone[window].positions, shared[window].positions);
+        }
+    }
+}
+
+/// The device log-mel against the host front end on a tone-and-noise clip
+/// shorter than its context, at both mel counts.
+fn checkDeviceLogMel(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const audio = @import("../pipelines/audio.zig");
+    const a = std.testing.allocator;
+    const seconds: u32 = 3;
+    const samples = try a.alloc(f32, 2 * audio.WHISPER_SAMPLE_RATE + 1234);
+    defer a.free(samples);
+    var prng = std.Random.DefaultPrng.init(0x3e2);
+    const random = prng.random();
+    for (samples, 0..) |*value, i| {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(audio.WHISPER_SAMPLE_RATE));
+        value.* = 0.4 * @sin(2.0 * std.math.pi * 440.0 * t) + 0.2 * @sin(2.0 * std.math.pi * 3100.0 * t) + 0.05 * (random.float(f32) - 0.5);
+    }
+    for ([_]u32{ 80, 128 }) |n_mels| {
+        const want = try audio.whisperMelFromPcmSecondsMels(a, samples, audio.WHISPER_SAMPLE_RATE, seconds, n_mels);
+        defer a.free(want);
+        const pcm = try audio.whisperPcmRows(a, samples, audio.WHISPER_SAMPLE_RATE, seconds);
+        defer a.free(pcm.rows);
+        const rows = try cb.fromFloat32Shape(pcm.rows, &.{ @intCast(pcm.count), audio.WHISPER_HOP_LENGTH });
+        defer cb.free(rows);
+        const features = try deviceLogMel(&cb, a, rows, pcm.frames, n_mels);
+        defer cb.free(features);
+        const got = try cb.toFloat32(features, a);
+        defer a.free(got);
+        try std.testing.expectEqual(want.len, got.len);
+        var worst: f32 = 0;
+        for (want, got) |x, y| worst = @max(worst, @abs(x - y));
+        std.debug.print("whisper device log-mel ({d} mels, {s}): max abs difference {e}\n", .{ n_mels, @tagName(cb.kind()), worst });
+        try std.testing.expect(worst <= 2e-4);
+    }
+}
+
+test "Whisper log-mel on Metal matches the host front end" {
+    try built_architectures.skipUnless(.whisper);
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(populateHd64, checkDeviceLogMel);
+}
+
+test "Whisper log-mel on CUDA matches the host front end" {
+    try built_architectures.skipUnless(.whisper);
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(populateHd64, checkDeviceLogMel);
+}
+
+test "Whisper windows decoding together match each window's own planned steps" {
+    try built_architectures.skipUnless(.whisper);
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(populateHd64, checkRowsMatchSingleSteps);
+}
+
+test "Whisper windows decoding together on Metal match each window's own planned steps" {
+    try built_architectures.skipUnless(.whisper);
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(populateHd64, checkRowsMatchSingleSteps);
+}
+
+test "Whisper windows decoding together on CUDA match each window's own planned steps" {
+    try built_architectures.skipUnless(.whisper);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const native = @import("../ops/native_compute.zig");
+    const a = std.testing.allocator;
+    var weights = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer weights.deinitOwned();
+    try populateHd64(&weights);
+    var compute = cuda.CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    // Whisper's CUDA route (`resolveSeq2seqPolicy`).
+    compute.capability_profile = .transformer_seq2seq;
+    var policy = @import("../ops/cuda/runtime_policy.zig").Seq2seq.reduced();
+    policy.vendor_attention = false;
+    policy.kv_reuse = false;
+    compute.configureSeq2seqPolicy(policy) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    var it = weights.resident_weights.iterator();
+    while (it.next()) |entry| try compute.insertWeightFromTensor(try a.dupe(u8, entry.key_ptr.*), &entry.value_ptr.tensor);
+    try checkRowsMatchSingleSteps(compute.computeBackend(), compute.computeBackend());
 }
 
 test "CUDA planned Whisper encoder stages each layer's Q/K/V input once and matches the eager encoder bit for bit" {

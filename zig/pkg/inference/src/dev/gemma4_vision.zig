@@ -14,13 +14,12 @@
 // limitations under the License.
 
 //! `gpt gemma4-vision --model <dir> --mmproj PATH --image PATH [--batch N]
-//! [--max-tokens N] [--tower source|sandwich] [--repeat N]
+//! [--max-tokens N] [--repeat N]
 //! [--backend native|metal|cuda]`: the Gemma 4 vision tower on `--batch`
 //! copies of one image, timed, with the SHA-256 of the projected rows.
 //! `--video PATH` projects a clip's selected frames instead of `--image`;
-//! `--audio PATH` runs the audio encoder on one clip (`--tower planned` for
-//! its planned layers, `source` for today's).
-//! `--tower source` is the qualification arm of the tower being replaced.
+//! `--audio PATH` runs the audio encoder on one clip (`--tower eager` runs
+//! the planned forward's ops without a plan, a reference arm).
 //! `--dump PATH` writes the last pass's audio rows there as little-endian
 //! F32, for comparing routes and backends row by row.
 //! `--request-reset` starts every pass with the backend's request reset, as
@@ -40,7 +39,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     var dump_path: ?[]const u8 = null;
     var batch: usize = 1;
     var max_tokens: ?usize = null;
-    var sandwich = true;
+    var planned_audio = true;
     var request_reset = false;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
@@ -67,7 +66,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
             batch = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, arg, "--max-tokens")) {
             max_tokens = try std.fmt.parseInt(usize, value, 10);
-        } else if (std.mem.eql(u8, value, "source")) sandwich = false else if (!std.mem.eql(u8, value, "sandwich") and !std.mem.eql(u8, value, "planned")) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, value, "eager")) planned_audio = false else if (!std.mem.eql(u8, value, "planned")) return error.InvalidArguments;
     }
     const common = try direct.Common.parse(rest.items);
     if ((image_path == null and video_path == null and audio_path == null) or mmproj == null or batch == 0 or batch > 8) {
@@ -83,8 +82,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     cb.execution_control = .{ .native_call_policy = .in_process, .io = io };
     const store = try projector.ProjectorStore.open(allocator, mmproj.?);
     defer store.close();
-    store.sandwich_tower = sandwich;
-    store.planned_audio = sandwich;
+    store.planned_audio = planned_audio;
     // As a loaded model's projector does: the tower's BF16 matrices bind in
     // place and keep their prepared slots between passes.
     store.provider_slot_sources = model.session.backend() == .metal and
@@ -92,7 +90,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     if (max_tokens) |cap| store.max_image_tokens = cap;
     var images: [8][]const u8 = undefined;
     @memset(images[0..batch], bytes);
-    std.debug.print("gpt gemma4-vision: backend={s} tower={s} batch={d} max_tokens={d}\n", .{ @tagName(model.session.backend()), if (sandwich) "sandwich" else "source", batch, store.max_image_tokens });
+    std.debug.print("gpt gemma4-vision: backend={s} audio={s} batch={d} max_tokens={d}\n", .{ @tagName(model.session.backend()), if (planned_audio) "planned" else "eager", batch, store.max_image_tokens });
     if (audio_path != null) for (0..common.repeat) |pass| {
         if (request_reset) try cb.beginRequest();
         const started = std.Io.Clock.awake.now(io);

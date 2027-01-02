@@ -249,6 +249,31 @@ pub const MmapRegion = struct {
         advise(@constCast(bytes.ptr), bytes.len, .dont_need);
     }
 
+    /// Drop this process's resident pages of consumed bytes inside this
+    /// mapping, whatever the platform. The mapping stays valid: a later read
+    /// faults the bytes back from the file. Only whole pages inside `bytes`
+    /// go; pages shared with neighbouring bytes stay. Linux takes the
+    /// `MADV_DONTNEED` hint. macOS keeps clean file pages resident through
+    /// `madvise` and `msync`, so the pages are mapped again from the file in
+    /// place (`MAP_FIXED`), which leaves them unpopulated. Advisory: a
+    /// failure leaves the pages as they were.
+    pub fn releaseCleanPages(self: *const MmapRegion, bytes: []const u8) void {
+        if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .wasi) return;
+        const page = std.heap.pageSize();
+        const base = @intFromPtr(self.data.ptr);
+        const start = @intFromPtr(bytes.ptr);
+        if (bytes.len == 0 or start < base or start - base > self.data.len or bytes.len > self.data.len - (start - base)) return;
+        const first = std.mem.alignForward(usize, start, page);
+        const end = std.mem.alignBackward(usize, start + bytes.len, page);
+        if (end <= first) return;
+        if (comptime builtin.os.tag.isDarwin()) {
+            const span: []align(std.heap.page_size_min) u8 = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(first))[0 .. end - first];
+            _ = std.posix.mmap(span.ptr, span.len, .{ .READ = true }, .{ .TYPE = .SHARED, .FIXED = true }, self.fd, first - base) catch return;
+        } else if (comptime supports_posix_file_advice) {
+            advise(@as([*]u8, @ptrFromInt(first)), end - first, .dont_need);
+        }
+    }
+
     /// For bounded importers that fund a single transfer window. A failed
     /// release must stop the importer before it starts the next window.
     pub fn releaseMappedPages(bytes: []const u8) !void {
