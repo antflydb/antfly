@@ -3366,13 +3366,6 @@ pub const AudioStorageScope = struct {
     }
 };
 
-pub const AudioScratchBoundary = struct {
-    storage: *AudioStorageScope,
-    owns_active_frame: bool = false,
-    context: ?*anyopaque = null,
-    quiesce: ?*const fn (*anyopaque) anyerror!void = null,
-};
-
 pub const EmbeddingStageControl = struct {
     ptr: *anyopaque,
     pause_fn: *const fn (*anyopaque) anyerror!void,
@@ -3391,8 +3384,6 @@ pub const EmbeddingStageControl = struct {
     video_consumer_fn: ?*const fn (*anyopaque, *const ComputeBackend) anyerror!EmbeddingCacheScope = null,
     image_cache_fn: ?*const fn (*anyopaque, *const ComputeBackend, EmbeddingImageCacheRequest, []const *CT) anyerror!EmbeddingCacheScope = null,
     vision_cache_fn: ?*const fn (*anyopaque, *const ComputeBackend, EmbeddingVisionCacheRequest, []const *CT) anyerror!EmbeddingCacheScope = null,
-    audio_scratch_fn: ?*const fn (*anyopaque, *const ComputeBackend, []const u64, []const CT, AudioScratchBoundary) anyerror!bool = null,
-    audio_cache_fn: ?*const fn (*anyopaque, *const ComputeBackend, @import("../execution/audio_schedule.zig").AudioRecipe, []const *CT) anyerror!EmbeddingCacheScope = null,
     /// A fenced ready-work boundary may keep its provider when uncontended.
     yield_ready_fn: ?*const fn (*anyopaque) anyerror!void = null,
     /// Marks the actual synchronous cuvid consumer boundary. Only a scope
@@ -3417,10 +3408,6 @@ pub const EmbeddingStageControl = struct {
     pub fn imageCache(self: *const @This(), cb: *const ComputeBackend, request: EmbeddingImageCacheRequest, live_inputs: []const *CT) !EmbeddingCacheScope {
         const run = self.image_cache_fn orelse return .{};
         return run(self.ptr, cb, request, live_inputs);
-    }
-    pub fn audioCache(self: *const @This(), cb: *const ComputeBackend, recipe: @import("../execution/audio_schedule.zig").AudioRecipe, live_inputs: []const *CT) !EmbeddingCacheScope {
-        const run = self.audio_cache_fn orelse return .{};
-        return run(self.ptr, cb, recipe, live_inputs);
     }
     pub fn visionCache(self: *const @This(), cb: *const ComputeBackend, request: EmbeddingVisionCacheRequest, live_inputs: []const *CT) !EmbeddingCacheScope {
         const run = self.vision_cache_fn orelse return .{};
@@ -4310,38 +4297,9 @@ pub const ComputeBackend = struct {
         packedLocalRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
     };
 
-    /// Admission, cancellation and publication for composite audio execution.
-    pub const GroupedAudioGeometry = struct {
-        recipe: *const @import("../execution/audio_schedule.zig").AudioRecipe,
-        segments: []const usize,
-        rows: usize,
-    };
-
-    pub const AudioWorkspaceDeclaration = @import("../execution/audio_schedule.zig").WorkspaceDeclaration;
-
-    pub const AudioDispatch = struct {
-        cleanup: @import("../execution/cleanup_context.zig").Context = .{},
-        control: ?InferenceExecutionControl = null,
-        defer_arena: bool = false,
-        geometry: ?GroupedAudioGeometry = null,
-        workspace: ?AudioWorkspaceDeclaration = null,
-    };
-
-    pub const AudioWorkspaceChoice = union(enum) {
-        compile,
-        observe,
-        declared: AudioWorkspaceDeclaration,
-    };
-
     pub const AudioExecutionRegion = struct {
-        workspaceChoice: ?*const fn (ctx: *anyopaque, recipe: @import("../execution/audio_schedule.zig").AudioRecipe) anyerror!AudioWorkspaceChoice = null,
-        /// Exact pre-submission scratch bytes, or null for an unsupported schedule.
-        workspaceBytes: ?*const fn (ctx: *anyopaque, physical: @import("../execution/grouped_audio_block.zig").Physical) anyerror!?usize = null,
         setControl: ?*const fn (ctx: *anyopaque, control: ?InferenceExecutionControl) ?InferenceExecutionControl = null,
         storage: ?*const fn (ctx: *anyopaque, begin: bool) anyerror!bool = null,
-        /// run submits work synchronously. Input handles are borrowed for the
-        /// callback and its returned output must own an independent handle.
-        execute: ?*const fn (ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: AudioDispatch) anyerror!?CT = null,
     };
 
     pub const TokenSelectionRegion = struct {
@@ -4620,9 +4578,6 @@ pub const ComputeBackend = struct {
         embeddingModelWeight: ?*const fn (ctx: *anyopaque, layer: usize, kind: EmbeddingModelWeight) ?CT = null,
         embeddingModelScalar: ?*const fn (ctx: *anyopaque, layer: usize) ?f32 = null,
         embeddingModelLinear: ?*const fn (ctx: *anyopaque, layer: usize, kind: EmbeddingModelProjection, input: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
-        audioNodeInto: ?*const fn (ctx: *anyopaque, node: *const anyopaque, values: []const ?CT, output: CT) anyerror!bool = null,
-        audioPreparedLinear: ?*const fn (ctx: *anyopaque, request: *const AudioPreparedLinearRequest) anyerror!?CT = null,
-        audioArenaView: ?*const fn (ctx: *anyopaque, arena: CT, offset: usize, bytes: usize, shape: [2]i32) anyerror!CT = null,
         audioPad: ?*const fn (ctx: *anyopaque, input: CT, p: AudioPadParams) anyerror!?CT = null,
         audioLogMelEnabled: ?*const fn (ctx: *anyopaque) bool = null,
         audioLogMel: ?*const fn (ctx: *anyopaque, pcm: CT, plan: CT, mask: CT, frames: usize, hop: usize, floor: f32) anyerror!?CT = null,
@@ -8156,35 +8111,6 @@ pub const ComputeBackend = struct {
         return output;
     }
 
-    pub fn supportsAudioExecution(self: *const ComputeBackend) bool {
-        return self.vtable.regions.audio_execution.execute != null;
-    }
-
-    pub fn audioExecution(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT) !?CT {
-        return self.audioExecutionWithArenaFunding(key, inputs, context, run, false, null);
-    }
-
-    /// The callback borrows read-only inputs and returns an independent output.
-    pub fn audioExecutionWithArenaFunding(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, defer_arena: bool, geometry: ?GroupedAudioGeometry) !?CT {
-        const op = self.vtable.regions.audio_execution.execute orelse return null;
-        const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
-        defer if (self.vtable.regions.audio_execution.setControl) |set| {
-            _ = set(self.ptr, previous);
-        };
-        try self.checkExecutionControl();
-        const cleanup = if (self.call_context) |invocation| invocation.cleanup else @import("../execution/cleanup_context.zig").Context{};
-        const dispatch: AudioDispatch = .{
-            .cleanup = cleanup,
-            .control = self.execution_control,
-            .defer_arena = defer_arena,
-            .workspace = if (geometry) |group| group.recipe.workspace else null,
-            .geometry = geometry,
-        };
-        const result = try self.observeBackendEntry(.audio_execution, op, .{ self.ptr, key, inputs, context, run, dispatch });
-        errdefer if (result) |ct| self.free(ct);
-        try self.checkExecutionControl();
-        return result;
-    }
     pub fn supportsAudioBatchLayouts(self: *const ComputeBackend) bool {
         return self.vtable.channelLayerNormReluBatch != null and self.vtable.flattenChannelsTimeFreqBatch != null and if (self.vtable.audioBatchLayoutsEnabled) |op| op(self.ptr) else false;
     }
@@ -10668,34 +10594,6 @@ test "decoder assigned output contracts decline legacy providers before submissi
     _ = try cb.decoderRuntimeApplyMultiplyAdd(&.{ .lhs = value, .rhs = value, .addend = value, .dim = 1 });
     _ = try cb.decoderRuntimeApplyMultiplyAdd2(&.{ .lhs0 = value, .rhs0 = value, .lhs1 = value, .rhs1 = value, .dim = 1 });
     try std.testing.expectEqual(@as(usize, 4), submissions);
-}
-
-test "audio execution forwards caller cleanup authority" {
-    const Cleanup = @import("../execution/cleanup_context.zig").Context;
-    const Invocation = @import("../execution/invocation_context.zig").Context;
-    const Epoch = @import("../execution/retirement_sink.zig").Epoch;
-    const Fixture = struct {
-        fn execute(raw: *anyopaque, _: u64, _: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: ComputeBackend.AudioDispatch) anyerror!?CT {
-            const observed: *Cleanup = @ptrCast(@alignCast(raw));
-            observed.* = dispatch.cleanup;
-            return try run(context, &.{});
-        }
-        fn body(_: *anyopaque, _: []const CT) anyerror!CT {
-            return @ptrFromInt(16);
-        }
-    };
-    var table = @import("native_compute.zig").vtable_impl;
-    table.regions.audio_execution.execute = Fixture.execute;
-    var observed: Cleanup = .{};
-    var cb = ComputeBackend{ .ptr = &observed, .vtable = &table };
-    const epoch: Epoch = undefined;
-    const invocation: Invocation = .{ .cleanup = .{ .boundary = &epoch } };
-    cb.call_context = &invocation;
-    try std.testing.expect((try cb.audioExecution(0, &.{}, &observed, Fixture.body)) != null);
-    try std.testing.expect(observed.boundary == &epoch);
-    cb.call_context = null;
-    try std.testing.expect((try cb.audioExecution(0, &.{}, &observed, Fixture.body)) != null);
-    try std.testing.expect(observed.boundary == null and !observed.outside_execution);
 }
 
 test "explicit invocation header free forwards caller cleanup and raw fallback never recurses" {

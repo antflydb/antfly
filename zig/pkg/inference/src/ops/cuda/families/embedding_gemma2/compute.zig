@@ -47,7 +47,6 @@ const allocDeviceBuffer = cuda_compute.allocDeviceBuffer;
 const allocOperationScratch = cuda_compute.allocOperationScratch;
 const allocShape2 = cuda_compute.allocShape2;
 const appendWorkspaceRegion = cuda_compute.appendWorkspaceRegion;
-const audioExecutionOp = cuda_compute.audioExecutionOp;
 const checkedAdd = cuda_compute.checkedAdd;
 const checkedMul = cuda_compute.checkedMul;
 const copyFromDeviceTracked = cuda_compute.copyFromDeviceTracked;
@@ -169,8 +168,6 @@ pub const EmbeddingGemma2Input = union(enum) {
 };
 
 pub fn evictEmbeddingGemma2Caches(self: *CudaCompute) !void {
-    if (self.audio_execution_active) return error.ResourceTemporarilyUnavailable;
-    try self.audio_plans.clearWithCleanup(.{});
     try self.embedding_gemma2.resize.clear(&self.ctx);
     try self.embedding_gemma2.execution.clear(self.allocator, &self.ctx);
     try self.embedding_gemma2.global_scratch.clear(&self.ctx);
@@ -617,28 +614,6 @@ test "embeddinggemma2 CUDA constant snapshots preserve bits after mutation evict
     const actual = try cb.toFloat32(hit, std.testing.allocator);
     defer std.testing.allocator.free(actual);
     try std.testing.expectEqualSlices(f32, &original, actual);
-}
-
-test "embeddinggemma2 CUDA active audio plan declines recursion and cache reclamation before GPU access" {
-    try built_architectures.skipUnless(.embedding_gemma2);
-    var compute = metadataOnlyTestCompute();
-
-    compute.runtime_policy = @import("../../runtime_policy.zig").Policy.resolve();
-
-    compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2.policy = .{ .audio_graph = true };
-    compute.audio_execution_active = true;
-    try std.testing.expect(try audioExecutionOp(&compute, 0, undefined, undefined, undefined, .{}) == null);
-    try std.testing.expectError(error.ResourceTemporarilyUnavailable, compute.evictEmbeddingGemma2Caches());
-    var plan: @import("../../audio_execution_plan.zig").Plan = undefined;
-    var scope = @import("../../../../execution/stream_workspace.zig").Scope{ .recipe = .{ .bound = &plan }, .base = 1 };
-    compute.execution_scope = &scope;
-    var bytes = [_]u8{0};
-    const device = buffer_mod.DeviceBuffer{ .ptr = 1, .len = bytes.len };
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, copyFromHostTracked(&compute, device, &bytes));
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, copyToHostTracked(&compute, device, &bytes));
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, copyToHostTrackedAndSync(&compute, device, &bytes));
-    try std.testing.expectError(error.InvalidCudaState, copyToHostTrackedAndSync(&compute, .{}, &bytes));
 }
 
 test "embeddinggemma2 CUDA generic full batch attention keeps read operands disjoint and repeats exactly" {

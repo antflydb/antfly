@@ -1769,101 +1769,6 @@ fn audioCacheConfig(cfg: AudioConfig) AudioCacheRecipe {
     };
 }
 
-test "audio cache recipe shares exact execution key and original HF packed names" {
-    try built_architectures.skipUnless(.gpt);
-    var cfg = embeddingGemma2AudioConfig();
-    cfg.source_scalar_storage = .full_f32; // Preserve the original arithmetic/key contract.
-    const recipe = audioCacheConfig(cfg);
-    const segments = [_]usize{ 11, 17, 5 };
-    const Legacy = struct {
-        fn key(value: AudioConfig, key_segments: []const usize, key_start: usize, key_end: usize) u64 {
-            var legacy = std.hash.Wyhash.init(0x616e74666c796175);
-            legacy.update(std.mem.sliceAsBytes(key_segments));
-            std.hash.autoHash(&legacy, .{ key_start, key_end });
-            std.hash.autoHash(&legacy, .{ value.audio_hidden, value.intermediate_size, value.head_count, value.conv_kernel_size, @as(u32, @bitCast(value.layer_norm_eps)), @as(u32, @bitCast(value.residual_weight)), value.attention_chunk_size, value.attention_context_left, @as(u32, @bitCast(value.attention_logit_cap)), @as(u32, @bitCast(value.attention_invalid_logits_value)), value.exclude_farthest_key });
-            return legacy.final();
-        }
-    };
-    const start: usize = 0;
-    const end: usize = 12;
-    try std.testing.expectEqual(Legacy.key(cfg, &segments, start, end), recipe.key(&segments, start, end));
-    try std.testing.expect(recipe.key(&segments, 0, 12) != recipe.key(&segments, 0, 6));
-    var right_context = cfg;
-    right_context.attention_context_right = 1;
-    try std.testing.expect(recipe.key(&segments, start, end) != audioCacheConfig(right_context).key(&segments, start, end));
-    try std.testing.expect(audio_schedule.supportsCudaAudioGraph(2, cfg.attention_context_right));
-    try std.testing.expect(audio_schedule.supportsCudaAudioGraph(4, cfg.attention_context_right));
-    try std.testing.expect(audio_schedule.supportsCudaAudioGraph(1, cfg.attention_context_right));
-    try std.testing.expect(!audio_schedule.supportsCudaAudioGraph(5, cfg.attention_context_right));
-    try std.testing.expect(!audio_schedule.supportsCudaAudioGraph(2, right_context.attention_context_right));
-    // Cold workspace admission describes exactly the tensor geometry of the
-    // segmented producer, including odd frame counts and rank-one masks.
-    var batch = recipe;
-    batch.frames = .{ 41, 68, 19, 0 };
-    batch.count = 3;
-    try batch.validate();
-    var invalid = batch;
-    invalid.chunk = 0;
-    try std.testing.expectError(error.InvalidPreparedAudioRecipe, invalid.validate());
-    invalid = batch;
-    invalid.conv_kernel = 0;
-    try std.testing.expectError(error.InvalidPreparedAudioRecipe, invalid.validate());
-    invalid = batch;
-    invalid.context_right = std.math.maxInt(usize);
-    try std.testing.expectError(error.InvalidPreparedAudioRecipe, invalid.validate());
-    var measured: [3]usize = undefined;
-    const rows = try batch.rowsAndSegments(&measured);
-    try std.testing.expectEqualSlices(usize, &segments, &measured);
-    try std.testing.expectEqual(@as(usize, 33), rows);
-    const full_key = batch.key(&segments, 0, batch.blocks);
-    try std.testing.expect(!try batch.matchesCudaDispatch(full_key, &segments, rows, 0, batch.blocks));
-    batch.graph_allowed = true;
-    batch.host_ops_empty = true;
-    try std.testing.expect(try batch.matchesCudaDispatch(full_key, &segments, rows, 0, batch.blocks));
-    var single = batch;
-    single.count = 1;
-    single.frames = .{ 41, 0, 0, 0 };
-    const single_rows = try single.rows();
-    const single_key = single.key(&.{}, 0, single.blocks);
-    try std.testing.expectEqual(@as(usize, 2), audio_schedule.ExecutionInputs.cudaCount(single.count));
-    try std.testing.expect(try single.matchesCudaDispatch(single_key, &.{}, single_rows, 0, single.blocks));
-    try std.testing.expect(!try single.matchesCudaDispatch(single_key, &.{single_rows}, single_rows, 0, single.blocks));
-    try std.testing.expect(!try single.matchesCudaDispatch(single_key, &.{}, single_rows + 1, 0, single.blocks));
-    var declared = batch;
-    declared.workspace = audio_schedule.WorkspaceDeclaration.init(&.{.{ .allocate = rows * batch.hidden * @sizeOf(f32) }}, 0);
-    try std.testing.expect(try declared.matchesCudaDispatch(full_key, &segments, rows, 0, batch.blocks));
-    try std.testing.expect(!try declared.matchesCudaDispatch(batch.key(&segments, 1, batch.blocks), &segments, rows, 1, batch.blocks));
-    try std.testing.expect(!try declared.matchesCudaDispatch(full_key, &segments, rows + 1, 0, batch.blocks));
-    try std.testing.expect(!try declared.matchesCudaDispatch(full_key, &.{ 17, 11, 5 }, rows, 0, batch.blocks));
-    const grouping = try audio_schedule.GroupedRows.resolve(batch.frames[0..batch.count]);
-    try std.testing.expectEqual(rows, grouping.total);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 11, 28 }, grouping.offsets[0..batch.count]);
-    const Inputs = audio_schedule.ExecutionInputs;
-    var shapes: [Inputs.count][2]i64 = undefined;
-    const metadata = try Inputs.describe(&shapes, rows, batch.hidden, batch.context_left, batch.heads);
-    try std.testing.expectEqualSlices(i64, &.{ 33, @intCast(batch.hidden) }, metadata[Inputs.hidden].shape);
-    try std.testing.expectEqualSlices(i64, &.{ @intCast(batch.context_left), @intCast(batch.hidden) }, metadata[Inputs.relative].shape);
-    for (metadata[Inputs.valid..Inputs.scales]) |mask| {
-        try std.testing.expectEqualSlices(i64, &.{33}, mask.shape);
-        try std.testing.expectEqual(rows, mask.elements);
-    }
-    for (metadata[Inputs.scales..Inputs.relative]) |scale| {
-        try std.testing.expectEqualSlices(i64, &.{@intCast(batch.hidden / batch.heads)}, scale.shape);
-        try std.testing.expectEqual(batch.hidden / batch.heads, scale.elements);
-    }
-    try std.testing.expectEqualSlices(i64, &.{33}, metadata[Inputs.segment_valid].shape);
-    try std.testing.expectEqual(rows, metadata[Inputs.segment_valid].elements);
-    try std.testing.expectEqual(Inputs.segment_start + 1, Inputs.cuda_count);
-    for (0..12) |layer| for ([_][]const u8{ "q", "k", "v" }, 0..) |component, index| {
-        var original: [128]u8 = undefined;
-        const logical = try std.fmt.bufPrint(&original, "a.blk.{d}.attn_{s}.weight", .{ layer, component });
-        const expected = try @import("embedding_gemma2_media_weights.zig").name(std.testing.allocator, logical);
-        defer std.testing.allocator.free(expected);
-        var actual: [128]u8 = undefined;
-        try std.testing.expectEqualStrings(expected, try AudioCacheRecipe.qkvWeightName(&actual, layer, index));
-    };
-}
-
 fn audioConfigForBackend(cb: *const ComputeBackend, declared: AudioConfig) !AudioConfig {
     var actual = declared;
     if (declared.source_scalar_storage == .bf16) actual.source_scalar_storage = try cb.sourceScalarStorage(.audio);
@@ -7533,89 +7438,6 @@ fn visionNormRopeParams(rows: usize, hidden: usize, head_dim: usize, geometry: G
     return .{ .rows = std.math.cast(u32, rows) orelse return null, .hidden = std.math.cast(u32, hidden) orelse return null, .head_dim = std.math.cast(u32, head_dim) orelse return null, .grid_x = std.math.cast(u32, geometry.grid_x) orelse return null, .grid_y = std.math.cast(u32, geometry.grid_y) orelse return null, .eps = eps, .theta = theta, .scale = if (compensate) @sqrt(@as(f32, @floatFromInt(head_dim))) else 1 };
 }
 
-fn rmsNormHeadChunksAnd2dRope(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    input: CT,
-    weight: CT,
-    rows: usize,
-    hidden: usize,
-    head_dim: usize,
-    geometry: Geometry,
-    eps: f32,
-    rope_theta: f32,
-    compensate_sdpa_scale: bool,
-) !CT {
-    if (visionNormRopeParams(rows, hidden, head_dim, geometry, eps, rope_theta, compensate_sdpa_scale)) |params| {
-        if (try cb.visionNormRope(input, weight, params)) |output| return output;
-    }
-    if (head_dim % 4 == 0 and cb.vtable.visionRope != null and cb.vtable.reshapeOp != null and cb.vtable.transposeOp != null and cb.vtable.multiplyScalar != null) {
-        const chunks = try cb.primReshape(input, &.{ @intCast(rows * (hidden / head_dim)), @intCast(head_dim) });
-        defer cb.free(chunks);
-        const normed = try cb.rmsNorm(chunks, weight, head_dim, eps);
-        defer cb.free(normed);
-        const layout = [_]i64{ @intCast(rows), @intCast(hidden / head_dim), 2, 2, @intCast(head_dim / 4) };
-        const shaped = try cb.primReshape(normed, &layout);
-        defer cb.free(shaped);
-        const reordered = try cb.primTranspose(shaped, &.{ 0, 1, 3, 2, 4 }, &layout);
-        defer cb.free(reordered);
-        const flat = try cb.primReshape(reordered, &.{ @intCast(rows), @intCast(hidden) });
-        defer cb.free(flat);
-        const positions = try allocator.alloc(u32, 2 * rows);
-        defer allocator.free(positions);
-        for (0..rows) |row| {
-            positions[row] = @intCast(row % geometry.grid_x);
-            positions[rows + row] = @intCast((row / geometry.grid_x) % geometry.grid_y);
-        }
-        const rotated = try cb.visionRope(flat, rows, head_dim, rope_theta, positions) orelse return error.UnsupportedResidentGemma4Vision;
-        defer cb.free(rotated);
-        const rotated_shape = try cb.primReshape(rotated, &layout);
-        defer cb.free(rotated_shape);
-        const restored = try cb.primTranspose(rotated_shape, &.{ 0, 1, 3, 2, 4 }, &layout);
-        defer cb.free(restored);
-        const result = try cb.primReshape(restored, &.{ @intCast(rows), @intCast(hidden) });
-        if (!compensate_sdpa_scale) return result;
-        defer cb.free(result);
-        return try cb.multiplyScalar(result, @sqrt(@as(f32, @floatFromInt(head_dim)))) orelse error.UnsupportedResidentGemma4Vision;
-    }
-    const input_data = try cb.toFloat32(input, allocator);
-    defer allocator.free(input_data);
-    const weight_data = try cb.toFloat32(weight, allocator);
-    defer allocator.free(weight_data);
-    if (input_data.len != rows * hidden or weight_data.len != head_dim) return error.InvalidTensorShape;
-    activations.rmsNorm(input_data, weight_data, head_dim, eps);
-    apply2dRope(input_data, rows, hidden, head_dim, geometry, rope_theta, compensate_sdpa_scale);
-    const shape = [_]i32{ @intCast(rows), @intCast(hidden) };
-    return cb.fromFloat32Shape(input_data, &shape);
-}
-
-fn rmsNormHeadChunksNoScale(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    input: CT,
-    rows: usize,
-    hidden: usize,
-    head_dim: usize,
-    eps: f32,
-) !CT {
-    if (cb.vtable.reshapeOp != null) {
-        const chunks = try cb.primReshape(input, &.{ @intCast(rows * (hidden / head_dim)), @intCast(head_dim) });
-        defer cb.free(chunks);
-        const normed = try rmsNormNoScaleCt(cb, allocator, chunks, rows * (hidden / head_dim), head_dim, eps);
-        defer cb.free(normed);
-        return cb.primReshape(normed, &.{ @intCast(rows), @intCast(hidden) });
-    }
-    const input_data = try cb.toFloat32(input, allocator);
-    defer allocator.free(input_data);
-    if (input_data.len != rows * hidden) return error.InvalidTensorShape;
-    const ones = try allocator.alloc(f32, head_dim);
-    defer allocator.free(ones);
-    @memset(ones, 1.0);
-    activations.rmsNorm(input_data, ones, head_dim, eps);
-    const shape = [_]i32{ @intCast(rows), @intCast(hidden) };
-    return cb.fromFloat32Shape(input_data, &shape);
-}
-
 fn apply2dRope(
     data: []f32,
     rows: usize,
@@ -9154,182 +8976,6 @@ test "device residency helper releases the host tensor when the upload fails" {
     try std.testing.expectEqualSlices(f32, &data, readback);
 }
 
-test "gemma4 video device normalization rope and pooling preserve host results without readback" {
-    try built_architectures.skipUnless(.gpt);
-    if (!@import("build_options").enable_metal) return error.SkipZigTest;
-    const gpu_hosted_store = @import("../ops/gpu_hosted_store.zig");
-    const metal_compute_mod = @import("../ops/metal_compute.zig");
-    const a = std.testing.allocator;
-    var store = gpu_hosted_store.WeightStore{ .allocator = a, .prefix = "", .lazy_weights = .empty };
-    defer {
-        metal_compute_mod.deinitPrefetchQueue(&store);
-        store.lazy_weights.deinit(a);
-    }
-    metal_compute_mod.initPrefetchQueue(&store, a);
-    var compute = try metal_compute_mod.MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
-    const geometry = Geometry{ .batches = 2, .width = 126, .height = 168, .grid_x = 9, .grid_y = 12, .pooled_x = 3, .pooled_y = 4 };
-    const rows = geometry.batches * geometry.grid_x * geometry.grid_y;
-    const hidden = 192;
-    const head_dim = 64;
-    const values = try a.alloc(f32, rows * hidden);
-    defer a.free(values);
-    for (values, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.017) + 0.2;
-    var weights: [head_dim]f32 = undefined;
-    for (&weights, 0..) |*w, i| w.* = 0.5 + @as(f32, @floatFromInt(i)) * 0.01;
-    const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(rows), hidden }));
-    defer cb.free(input);
-    const weight = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&weights, &.{head_dim}));
-    defer cb.free(weight);
-    for ([_]bool{ false, true }) |compensate| {
-        const expected = try a.dupe(f32, values);
-        defer a.free(expected);
-        activations.rmsNorm(expected, &weights, head_dim, 1e-6);
-        for (0..geometry.batches) |batch| {
-            var single = geometry;
-            single.batches = 1;
-            const frame_rows = geometry.grid_x * geometry.grid_y;
-            apply2dRope(expected[batch * frame_rows * hidden ..][0 .. frame_rows * hidden], frame_rows, hidden, head_dim, single, 100.0, compensate);
-        }
-        const before = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-        const result = try rmsNormHeadChunksAnd2dRope(&cb, a, input, weight, rows, hidden, head_dim, geometry, 1e-6, 100.0, compensate);
-        defer cb.free(result);
-        try std.testing.expectEqual(before, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
-        const actual = try cb.toFloat32(result, a);
-        defer a.free(actual);
-        for (actual, expected) |got, want| try std.testing.expectApproxEqAbs(want, got, 3e-5);
-    }
-    var ones: [head_dim]f32 = undefined;
-    @memset(&ones, 1.0);
-    const expected_v = try a.dupe(f32, values);
-    defer a.free(expected_v);
-    activations.rmsNorm(expected_v, &ones, head_dim, 1e-6);
-    const before_v = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-    const v = try rmsNormHeadChunksNoScale(&cb, a, input, rows, hidden, head_dim, 1e-6);
-    defer cb.free(v);
-    try std.testing.expectEqual(before_v, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
-    const actual_v = try cb.toFloat32(v, a);
-    defer a.free(actual_v);
-    for (actual_v, expected_v) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-6);
-    const cfg = Config{ .text_hidden = 8, .vision_hidden = hidden, .intermediate_size = 384, .block_count = 1, .head_count = 3, .image_size = 168, .patch_size = 14, .layer_norm_eps = 1e-6, .image_mean = .{ 0.5, 0.5, 0.5 }, .image_std = .{ 0.5, 0.5, 0.5 } };
-    const axis_positions = 16;
-    const position_values = try a.alloc(f32, 2 * axis_positions * hidden);
-    defer a.free(position_values);
-    for (position_values, 0..) |*value, i| value.* = @cos(@as(f32, @floatFromInt(i)) * 0.021);
-    const position_tensor = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(position_values, &.{ 2, axis_positions, hidden }));
-    defer cb.free(position_tensor);
-    const before_positions = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-    const positioned = try addPositionEmbeddingsDevice(&cb, a, input, position_tensor, hidden, geometry);
-    defer cb.free(positioned);
-    try std.testing.expectEqual(before_positions, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
-    const actual_positioned = try cb.toFloat32(positioned, a);
-    defer a.free(actual_positioned);
-    for (0..rows) |row| {
-        const x = row % geometry.grid_x;
-        const y = (row / geometry.grid_x) % geometry.grid_y;
-        for (0..hidden) |h| {
-            const i = row * hidden + h;
-            const expected = values[i] + (positionEmbeddingValue(position_values, hidden, axis_positions, 0, x, h, false) + positionEmbeddingValue(position_values, hidden, axis_positions, 1, y, h, false));
-            try std.testing.expectApproxEqAbs(expected, actual_positioned[i], 2e-6);
-        }
-    }
-    const dense_name = "video-test.dense-position-embedding";
-    {
-        store.prefetch.lock();
-        defer store.prefetch.unlock();
-        try store.lazy_weights.put(a, dense_name, .{
-            .tensor_ref = .{ .name = dense_name },
-            .host_loaded = .{ .tensor = .{
-                .data = std.mem.sliceAsBytes(position_values),
-                .shape = &.{ 2, axis_positions, hidden },
-                .dtype = .f32,
-                .name = dense_name,
-                .allocator = a,
-                .owns_data = false,
-                .owns_shape = false,
-            } },
-        });
-    }
-    const dense_weight = try cb.getWeight(dense_name);
-    defer cb.free(dense_weight);
-    const before_dense = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-    const dense_positioned = try addPositionEmbeddingsDevice(&cb, a, input, dense_weight, hidden, geometry);
-    defer cb.free(dense_positioned);
-    try std.testing.expectEqual(before_dense, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
-    const actual_dense = try cb.toFloat32(dense_positioned, a);
-    defer a.free(actual_dense);
-    for (actual_dense, actual_positioned) |got, expected| try std.testing.expectApproxEqAbs(expected, got, 2e-6);
-    const retained_shape = try cb.tensorShape(dense_weight, a);
-    defer a.free(retained_shape);
-    try std.testing.expectEqualSlices(i64, &.{ 2, axis_positions, hidden }, retained_shape);
-    try std.testing.expectError(error.InvalidTensorShape, cb.embeddingLookup(dense_weight, &.{-1}, 1, hidden));
-    try std.testing.expectError(error.InvalidTensorShape, cb.embeddingLookup(dense_weight, &.{0}, 2, hidden));
-    try std.testing.expectError(error.InvalidTensorShape, cb.embeddingLookup(dense_weight, &.{2 * axis_positions}, 1, hidden));
-    // Official position weights arrive as packed BF16 with three axes.
-    // Exercise that storage contract as well as the F32 device tensor above.
-    const position_bits = try a.alloc(u16, position_values.len);
-    defer a.free(position_bits);
-    const rounded_positions = try a.alloc(f32, position_values.len);
-    defer a.free(rounded_positions);
-    for (position_values, position_bits, rounded_positions) |value, *bits, *rounded| {
-        bits.* = @intCast(@as(u32, @bitCast(value)) >> 16);
-        rounded.* = @bitCast(@as(u32, bits.*) << 16);
-    }
-    const packed_name = "video-test.position-embedding";
-    {
-        store.prefetch.lock();
-        defer store.prefetch.unlock();
-        try store.lazy_weights.put(a, packed_name, .{
-            .tensor_ref = .{ .name = packed_name },
-            .quantized_storage = .{
-                .tensor_type = .{ .known = .BF16 },
-                .raw_bytes = std.mem.sliceAsBytes(position_bits),
-                .shape = &.{ 2, axis_positions, hidden },
-                .raw_owned = false,
-                .allocator = a,
-            },
-        });
-    }
-    const packed_tensor = try cb.getWeight(packed_name);
-    defer cb.free(packed_tensor);
-    const before_packed = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-    const packed_result = try addPositionEmbeddingsDevice(&cb, a, input, packed_tensor, hidden, geometry);
-    defer cb.free(packed_result);
-    try std.testing.expectEqual(before_packed, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
-    const actual_packed = try cb.toFloat32(packed_result, a);
-    defer a.free(actual_packed);
-    for (0..rows) |row| {
-        const x = row % geometry.grid_x;
-        const y = (row / geometry.grid_x) % geometry.grid_y;
-        for (0..hidden) |h| {
-            const i = row * hidden + h;
-            const expected = values[i] + (positionEmbeddingValue(rounded_positions, hidden, axis_positions, 0, x, h, false) + positionEmbeddingValue(rounded_positions, hidden, axis_positions, 1, y, h, false));
-            try std.testing.expectApproxEqAbs(expected, actual_packed[i], 2e-6);
-        }
-    }
-    const invalid_geometry = Geometry{ .width = 252, .height = 168, .grid_x = 18, .grid_y = 12, .pooled_x = 6, .pooled_y = 4 };
-    try std.testing.expectError(error.InvalidPositionEmbeddingShape, addPositionEmbeddingsDevice(&cb, a, input, position_tensor, hidden, invalid_geometry));
-    const expected_pool = try a.alloc(f32, geometry.tokenCount() * hidden);
-    for (0..geometry.batches) |batch| {
-        var single = geometry;
-        single.batches = 1;
-        const frame_rows = geometry.grid_x * geometry.grid_y;
-        const frame_pool = try averagePoolSpatial(a, values[batch * frame_rows * hidden ..][0 .. frame_rows * hidden], cfg, single);
-        defer a.free(frame_pool);
-        @memcpy(expected_pool[batch * single.tokenCount() * hidden ..][0..frame_pool.len], frame_pool);
-    }
-    defer a.free(expected_pool);
-    const before_pool = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-    const pooled = try averagePoolSpatialDevice(&cb, a, input, cfg, geometry);
-    defer cb.free(pooled);
-    try std.testing.expectEqual(before_pool, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
-    const actual_pool = try cb.toFloat32(pooled, a);
-    defer a.free(actual_pool);
-    for (actual_pool, expected_pool) |got, want| try std.testing.expectApproxEqAbs(want, got, 4e-6);
-}
-
 fn rejectGemma4VisionReadback(_: *anyopaque, _: CT, _: std.mem.Allocator) anyerror![]f32 {
     return error.UnexpectedGemma4VisionReadback;
 }
@@ -9359,14 +9005,10 @@ fn checkGemma4VisionResidency(cb: ComputeBackend, reference: ComputeBackend) !vo
         defer reference.free(reference_input);
         const reference_weight = try reference.fromFloat32Shape(&weights, &.{8});
         defer reference.free(reference_weight);
-        for ([_]u8{ 0, 1, 2, 3 }) |stage| {
+        {
             const before = cb.debugTimingSnapshot();
             const before_runtime = cb.trainingRuntimeStats();
-            const actual_ct = switch (stage) {
-                0, 1 => try rmsNormHeadChunksAnd2dRope(&resident, allocator, input, weight, 24, 16, 8, geometry, 1e-6, 10_000, stage == 0),
-                2 => try rmsNormHeadChunksNoScale(&resident, allocator, input, 24, 16, 8, 1e-6),
-                else => try averagePoolSpatialTensor(&resident, allocator, input, cfg, geometry),
-            };
+            const actual_ct = try averagePoolSpatialTensor(&resident, allocator, input, cfg, geometry);
             defer cb.free(actual_ct);
             const after = cb.debugTimingSnapshot();
             if (cb.kind() == .metal) {
@@ -9374,11 +9016,7 @@ fn checkGemma4VisionResidency(cb: ComputeBackend, reference: ComputeBackend) !vo
                 try std.testing.expectEqual(before.provider.metal_tensor_to_host_device_calls, after.provider.metal_tensor_to_host_device_calls);
             }
             if (cb.kind() == .cuda) try std.testing.expectEqual(before_runtime.d2h_bytes, cb.trainingRuntimeStats().d2h_bytes);
-            const expected_ct = switch (stage) {
-                0, 1 => try rmsNormHeadChunksAnd2dRope(&host, allocator, reference_input, reference_weight, 24, 16, 8, geometry, 1e-6, 10_000, stage == 0),
-                2 => try rmsNormHeadChunksNoScale(&host, allocator, reference_input, 24, 16, 8, 1e-6),
-                else => try averagePoolSpatialTensor(&host, allocator, reference_input, cfg, geometry),
-            };
+            const expected_ct = try averagePoolSpatialTensor(&host, allocator, reference_input, cfg, geometry);
             defer reference.free(expected_ct);
             const actual = try cb.toFloat32(actual_ct, allocator);
             defer allocator.free(actual);
@@ -11534,50 +11172,6 @@ test "embeddinggemma2 Metal tiled convolution preserves channels spatial tails p
     try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkMetalTiledConv);
 }
-fn checkAudioExecution(cb: ComputeBackend, _: ComputeBackend) !void {
-    const a = std.testing.allocator;
-    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2.policy.audio_graph = true;
-    const Run = struct {
-        cb: ComputeBackend,
-        cancel: bool = false,
-        fn call(raw: *anyopaque, inputs: []const CT) !CT {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const sum = try self.cb.add(inputs[0], inputs[1]);
-            defer self.cb.free(sum);
-            if (self.cancel) return error.Cancelled;
-            return self.cb.multiply(sum, inputs[1]);
-        }
-    };
-    var run = Run{ .cb = cb };
-    const scale_values: [64]f32 = @splat(2);
-    const scale = try deviceResidentFromFloat32(&cb, &scale_values, &.{ 8, 8 });
-    defer cb.free(scale);
-    for (0..8) |iteration| {
-        const values: [64]f32 = @splat(@floatFromInt(iteration));
-        const input = try deviceResidentFromFloat32(&cb, &values, &.{ 8, 8 });
-        defer cb.free(input);
-        const transfers = @import("../ops/media_residency_test.zig").Transfers.snapshot(cb);
-        if (iteration == 1 or iteration == 2) {
-            run.cancel = true;
-            try std.testing.expectError(error.Cancelled, cb.audioExecution(17, &.{ input, scale }, &run, Run.call));
-            run.cancel = false;
-        }
-        const out = (try cb.audioExecution(17, &.{ input, scale }, &run, Run.call)).?;
-        defer cb.free(out);
-        try transfers.expectUnchanged(cb);
-        const data = try cb.toFloat32(out, a);
-        defer a.free(data);
-        for (data) |v| try std.testing.expectEqual(@as(f32, @floatFromInt((iteration + 2) * 2)), v);
-    }
-    try std.testing.expect(compute.audio_graph_replays > 0 and compute.audio_arena_executes > 0);
-}
-test "embeddinggemma2 CUDA audio execution refreshes stable inputs and replays learned lifetimes" {
-    try built_architectures.skipUnless(.gpt);
-    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkAudioExecution);
-}
-
 fn benchmarkAudioKernels(cb: ComputeBackend, _: ComputeBackend) !void {
     if (!platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_BENCH_AUDIO")) return error.SkipZigTest;
     const Env = struct {

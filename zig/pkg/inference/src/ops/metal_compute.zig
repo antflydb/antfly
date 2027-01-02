@@ -181,7 +181,6 @@ const linalg = @import("inference_linalg");
 const ocrLogitSummary = @import("../util/ocr_parity.zig").ocrLogitSummary;
 
 const WeightStore = gpu_hosted_store_mod.WeightStore;
-const audio_tape = @import("../execution/audio_schedule.zig");
 const PreparedTensorStorage = @import("../execution/prepared_tensor_storage.zig").Storage;
 pub const NativeWeightStore = native_compute_mod.WeightStore;
 pub const CT = ops.CT;
@@ -706,7 +705,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             // A Session/profile must not borrow some external caller's frame.
             // Failure before entered=true owns only metadata/exclusion, so its
             // drain cannot cancel or wait on that unrelated frame/capture.
-            if (self.audio_capture != null or metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime)) return error.UnknownExternalOperationFrame;
+            if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime)) return error.UnknownExternalOperationFrame;
         }
         if (record.mode == .metadata) {
             // Direct cache reclamation owns residency before this index domain.
@@ -1182,7 +1181,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!kernel_backend_impl.accepts(cb.vtable)) return false;
         _ = preparedBackendIdentity(cb) orelse return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.audio_capture == null and !self.ownsMetadataIndex();
+        return !self.ownsMetadataIndex();
     }
 
     pub fn preparedBackendIdentity(cb: *const ops.ComputeBackend) ?PreparedBackendIdentity {
@@ -1796,13 +1795,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     require_qwen_vision_resident: bool = false,
     embedding_stage_suspended: bool = false,
     audio_execution_control: ?@import("../execution_control.zig").InferenceExecutionControl = null,
-    audio_capture: ?*audio_tape.Capture = null,
-    audio_eager_plan: ?*const audio_tape.Plan = null,
     audio_storage_depth: usize = 0,
     audio_clamp_bank: ?MetalTensor = null,
     audio_clamp_charge: usize = 0,
-    audio_encoding_trial: ?AudioFrameTrial = null,
-    audio_submitted_trial: ?AudioFrameTrial = null,
     embedding_bindings_enabled: bool = false,
     embedding_workspace: ?*@import("metal_embedding_bindings.zig").Workspace = null,
     data: *WeightStore,
@@ -2048,7 +2043,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (self.compute != null or !acceptsEmbeddingStage(cb)) return error.UnsupportedReaderEpochBackend;
             if (current.outside_execution or current.boundary == null) return error.MissingCurrentCleanupEpoch;
             const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-            if (compute.owned_native_provider or compute.data.shared_metal_native_provider != compute.provider_impl or compute.embedding_stage_suspended or compute.reader_epoch_suspended or compute.shared_provider_lease_io == null or compute.engine_operation == null or compute.engine_borrowed_operation != null or compute.audio_capture != null) return error.ReaderEpochBackendBusy;
+            if (compute.owned_native_provider or compute.data.shared_metal_native_provider != compute.provider_impl or compute.embedding_stage_suspended or compute.reader_epoch_suspended or compute.shared_provider_lease_io == null or compute.engine_operation == null or compute.engine_borrowed_operation != null) return error.ReaderEpochBackendBusy;
             _ = try current.operationFor(cb);
             // A borrowed receiving Context cannot escape into parked custody.
             // The actual provider owner serializes these runtime policy facts.
@@ -3909,7 +3904,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return .{ .request = request, .allocations = allocations, .staging = try role_types.Plan.capture(requirements, stage_capture), .shared_upload_limit = limit, .capabilities = capabilities, .frame_index = initial_index, .mask_span = logical.mask, .host_cpu_bytes = logical.host };
         }
         pub fn validate(self: *const WorkspaceTailDeclaration, receiver: *const MetalCompute) !void {
-            if (receiver.audio_capture != null) return error.WorkspaceTailChanged;
             const runtime = receiver.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
             if (antfly_metal_workspace_tail_capabilities(@ptrCast(runtime)) != self.capabilities) return error.WorkspaceTailChanged;
             const logical = try describe(self.request, self.shared_upload_limit);
@@ -4278,7 +4272,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
         if (!current.outside_execution and expected_model_data == @as(*const anyopaque, @ptrCast(self.data)) and
             self.data.shared_metal_native_provider == self.provider_impl and !self.owned_native_provider and
-            self.engine_borrowed_operation == null and self.engine_operation != null and self.audio_capture == null and
+            self.engine_borrowed_operation == null and self.engine_operation != null and
             toBuf(tensor).resident_owner == @as(*anyopaque, @ptrCast(self)) and toBuf(tensor).shared_view_index_refcount == null and
             toBuf(tensor).native_dense_host_cache == null and toBuf(tensor).materialized_view_cache == null and
             toBuf(tensor).resident_index_storage == null and canDetachDenseF32Root(tensor, @ptrCast(runtime)) and
@@ -9797,7 +9791,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return false;
         if (metal_runtime.antfly_metal_decode_runtime_defer_submitted_frame_wait(runtime) == 0) return false;
         // The deferred frame's wait is no longer observed here.
-        self.audio_submitted_trial = null;
         return true;
     }
 
@@ -10318,7 +10311,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(backend.ptr));
         if (@as(*const anyopaque, @ptrCast(self.data)) != expected_model_data or self.owned_native_provider or
             self.data.shared_metal_native_provider != self.provider_impl or self.engine_borrowed_operation != null or
-            (self.engine_operation == null and self.shared_provider_lease_io == null) or self.audio_capture != null)
+            (self.engine_operation == null and self.shared_provider_lease_io == null))
             return null;
         const actual_operation = currentEngineOperation(self) orelse return error.BackendOperationInactive;
         const supplied_operation = current.operation orelse return error.BackendCleanupAuthorityRequired;
@@ -10369,8 +10362,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         freeWithCleanupOp(ctx, tensor, .{});
     }
     pub fn freeWithCleanupOp(ctx: *anyopaque, tensor: CT, current: @import("../execution/cleanup_context.zig").Context) void {
-        const owner: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (owner.audio_capture) |capture| capture.forget(tensor);
         const buf = toBuf(tensor);
         if (buf.companion_owner) |companion| if (companion != ctx) {
             const backend: ops.ComputeBackend = .{ .ptr = companion, .vtable = buf.companion_owner_vtable.? };
@@ -12039,7 +12030,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     // the ordinary preparation path and never to descriptor admission.
     fn hostInputRequirementsOp(ctx: *anyopaque, logical: @import("ml").graph.Shape) anyerror!?@import("../execution/host_ingress.zig").Requirements {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.audio_capture != null) return null;
         const profile: u32 = switch (logical.dtype) {
             .f32 => 1,
             .i32 => 2,
@@ -12416,7 +12406,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn directRouteSupported(ctx: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor) bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.audio_capture != null or !self.provider_impl.hasDecoderRuntime() or !supportsAssignedDescriptor(descriptor)) return false;
+        if (!self.provider_impl.hasDecoderRuntime() or !supportsAssignedDescriptor(descriptor)) return false;
         return switch (descriptor.operation) {
             // Slot-prepared linears need a separate provider contract.
             .linear => false,
@@ -12654,7 +12644,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
         fn supported(ctx: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor) bool {
             const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-            return descriptor.operation == .linear and self.audio_capture == null and
+            return descriptor.operation == .linear and
                 self.provider_impl.hasDecoderRuntime() and supportsAssignedDescriptor(descriptor);
         }
         fn bindingKey(compute: *MetalCompute, descriptor: *const ops.kernel_descriptor.Descriptor, bindings: []const route.Binding) ?DynamicLinearSlotKey {
@@ -12823,7 +12813,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
         fn noFrame(compute: *MetalCompute) bool {
             const runtime = compute.provider_impl.raw_decode_runtime orelse return false;
-            return compute.audio_capture == null and !metal_runtime.hasActiveFrame(runtime) and !metal_runtime.hasSubmittedFrame(runtime);
+            return !metal_runtime.hasActiveFrame(runtime) and !metal_runtime.hasSubmittedFrame(runtime);
         }
         fn request(self: *@This()) operation_mod.Request {
             return .{ .implementation = self.implementation, .program = self.program, .mode = .managed };
@@ -13066,7 +13056,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const program = self.frame_program orelse return false;
             const current = operation orelse return false;
             current.validate(.{ .implementation = self.linears[0].implementation, .program = program, .mode = .managed }) catch return false;
-            return self.compute.audio_capture == null and metal_runtime.hasActiveFrame(self.compute.provider_impl.raw_decode_runtime);
+            return metal_runtime.hasActiveFrame(self.compute.provider_impl.raw_decode_runtime);
         }
         fn encodeInFrame(self: *const @This(), request: ProjectionPack.Request, input: MetalTensor, rows: usize, outputs: []const MetalTensor, scratch: MetalTensor) !void {
             const pack = self.compute.lockInstalledProjectionPack(request) orelse return error.PreparedRegionBindingChanged;
@@ -14936,7 +14926,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const descriptor = request.descriptor;
         if (!supportsAssignedDescriptor(descriptor)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.audio_capture != null or !self.provider_impl.hasDecoderRuntime()) return false;
+        if (!self.provider_impl.hasDecoderRuntime()) return false;
         if (descriptor.operation == .add_mul_scalar and !metal_runtime.assignedAddMulScalarAvailable(self.provider_impl)) return false;
         const dense_attention = descriptor.operation == .dense_attention_rows or descriptor.operation == .dense_attention_prefix;
         var attention_geometry: ?ops.kernel_descriptor.DenseAttentionRows = null;
@@ -22308,7 +22298,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn rmsNormBareImpl(ctx: *anyopaque, input: CT, dim: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.audio_capture != null or dim == 0 or dim > std.math.maxInt(i32)) return null;
+        if (dim == 0 or dim > std.math.maxInt(i32)) return null;
         const source = denseDeviceF32(input) orelse return null;
         if (source.ndim() != 2 or source.dim(1) <= 0 or @as(usize, @intCast(source.dim(1))) != dim) return null;
         var device_weight = (try self.unitRmsWeightDeviceTensor(dim)) orelse return null;
@@ -22674,302 +22664,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(result);
     }
 
-    fn audioTapeRmsNorm(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try rmsNormOp(ctx, input, weight, dim, eps);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            const output = result;
-            {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 2;
-                node.args = .{ .rmsNorm = .{ .input = node.inputs[0], .weight = node.inputs[1], .dim = dim, .eps = eps } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeRmsNormClamped(ctx: *anyopaque, input: CT, weight: CT, p: ops.NormClampParams) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try rmsNormClampedOp(ctx, input, weight, p);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 2;
-                node.args = .{ .rmsNormClamped = .{ .input = node.inputs[0], .weight = node.inputs[1], .p = p } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeRmsNormResidual(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: usize, eps: f32, norm_scale: f32, output_scale: f32) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try rmsNormResidualOp(ctx, input, weight, residual, dim, eps, norm_scale, output_scale);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[2] = self.audioTapeInput(capture, residual) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 3;
-                node.args = .{ .rmsNormResidual = .{ .input = node.inputs[0], .weight = node.inputs[1], .residual = node.inputs[2], .dim = dim, .eps = eps, .norm_scale = norm_scale, .output_scale = output_scale } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeLinearNoBias(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try linearNoBiasOp(ctx, input, weight, rows, in_dim, out_dim);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            const output = result;
-            {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 2;
-                node.args = .{ .linearNoBias = .{ .input = node.inputs[0], .weight = node.inputs[1], .rows = rows, .in_dim = in_dim, .out_dim = out_dim } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeClippedLinear(ctx: *anyopaque, input: CT, weight: CT, p: ops.ClippedLinearParams) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try clippedLinearOp(ctx, input, weight, p);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 2;
-                node.args = .{ .clippedLinear = .{ .input = node.inputs[0], .weight = node.inputs[1], .p = p } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeClampScalar(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try clampScalarOp(ctx, input, min_value, max_value);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 1;
-                node.args = .{ .clampScalar = .{ .input = node.inputs[0], .min_value = min_value, .max_value = max_value } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeClampSilu(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try clampSiluOp(ctx, input, min_value, max_value);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 1;
-                node.args = .{ .clampSilu = .{ .input = node.inputs[0], .min_value = min_value, .max_value = max_value } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeSilu(ctx: *anyopaque, input: CT) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try siluOp(ctx, input);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            const output = result;
-            {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 1;
-                node.args = .{ .silu = .{ .input = node.inputs[0] } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeAdd(ctx: *anyopaque, a: CT, b: CT) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try addOp(ctx, a, b);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            const output = result;
-            {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, a) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, b) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 2;
-                node.args = .{ .add = .{ .a = node.inputs[0], .b = node.inputs[1] } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeGluRows(ctx: *anyopaque, input: CT, rows: usize, dim: usize) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try gluRowsOp(ctx, input, rows, dim);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 1;
-                node.args = .{ .gluRows = .{ .input = node.inputs[0], .rows = rows, .dim = dim } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeDepthwiseCausalConv1d(ctx: *anyopaque, input: CT, weight: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try depthwiseCausalConv1dOp(ctx, input, weight, rows, dim, kernel_size);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 2;
-                node.args = .{ .depthwiseCausalConv1d = .{ .input = node.inputs[0], .weight = node.inputs[1], .rows = rows, .dim = dim, .kernel_size = kernel_size } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeDepthwiseCausalConv1dSegmented(ctx: *anyopaque, input: CT, weight: CT, starts: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try depthwiseCausalConv1dSegmentedOp(ctx, input, weight, starts, rows, dim, kernel_size);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[1] = self.audioTapeInput(capture, weight) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.inputs[2] = self.audioTapeInput(capture, starts) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 3;
-                node.args = .{ .depthwiseCausalConv1dSegmented = .{ .input = node.inputs[0], .weight = node.inputs[1], .starts = node.inputs[2], .rows = rows, .dim = dim, .kernel_size = kernel_size } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeSliceLastDim(ctx: *anyopaque, tensor: CT, start: usize, stop: usize) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try sliceLastDimOp(ctx, tensor, start, stop);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            const output = result;
-            {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, tensor) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 1;
-                node.args = .{ .sliceLastDim = .{ .tensor = node.inputs[0], .start = start, .stop = stop } };
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
-    fn audioTapeLinearPackedNamed(ctx: *anyopaque, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const result = try linearPackedNamedOp(ctx, input, names, widths, rows, in_dim);
-        if (self.audio_capture) |capture| if (!capture.failed) {
-            if (result) |output| {
-                var node = audio_tape.Node{ .args = undefined };
-                node.inputs[0] = self.audioTapeInput(capture, input) catch {
-                    capture.failed = true;
-                    return result;
-                };
-                node.input_count = 1;
-                if (names.len == 0 or names.len > 3 or widths.len != names.len) {
-                    capture.failed = true;
-                    return result;
-                }
-                node.args = .{ .linearPackedNamed = .{ .input = node.inputs[0], .names_storage = undefined, .names_lengths = @splat(0), .name_count = @intCast(names.len), .widths = @splat(0), .rows = rows, .in_dim = in_dim } };
-                for (names, 0..) |name, i| {
-                    if (name.len > 192) {
-                        capture.failed = true;
-                        return result;
-                    }
-                    @memcpy(node.args.linearPackedNamed.names_storage[i][0..name.len], name);
-                    node.args.linearPackedNamed.names_lengths[i] = @intCast(name.len);
-                    node.args.linearPackedNamed.widths[i] = widths[i];
-                }
-                self.audioTapeAppend(capture, node, output);
-            }
-        };
-        return result;
-    }
     fn embeddingModelPrepareOp(ctx: *anyopaque, layers: usize) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         self.embedding_workspace = null;
@@ -23656,36 +23350,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else null;
         return audioPreparedLinearOp(ctx, &.{ .input = input, .slot = slot, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .output = output });
     }
-    pub fn audioTapeAppend(self: *MetalCompute, capture: *audio_tape.Capture, node: audio_tape.Node, output: CT) void {
-        _ = self;
-        var shaped = node;
-        if (denseDeviceF32(output)) |mt| if (mt.ndim() == 2) {
-            shaped.output_rows = @intCast(mt.dim(0));
-            shaped.output_dim = @intCast(mt.dim(1));
-        };
-        capture.append(shaped, output);
-    }
-    pub fn audioTapeInput(self: *MetalCompute, capture: *audio_tape.Capture, ct: CT) !u16 {
-        if (capture.find(ct)) |id| return id;
-        const buf = toBuf(ct);
-        if (buf.weight_handle_name) |full_name| {
-            const name = if (self.data.prefix.len > 0 and std.mem.startsWith(u8, full_name, self.data.prefix)) full_name[self.data.prefix.len + 1 ..] else full_name;
-            return capture.constant(ct, name, false);
-        }
-        if (buf.metal_tensor) |mt| if (mt.isDevice()) {
-            var it = self.provider_impl.embeddinggemma2_constant_cache.iterator();
-            while (it.next()) |entry| {
-                const other = entry.value_ptr.tensor;
-                if (mt.deviceHandle() == other.deviceHandle() and mt.deviceByteOffset() == other.deviceByteOffset() and mt.elemCount() == other.elemCount()) return capture.constant(ct, entry.key_ptr.*, true);
-            }
-        };
-        if (audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_AUDIO_STATS")) {
-            std.debug.print("metal_audio_schedule unknown_operand elements={d} metal={} lazy={} host_elements={d} nodes={d}\n", .{ bufElemCount(buf), buf.metal_tensor != null, buf.lazy_entry != null, buf.data.len, capture.plan.count });
-            for (capture.plan.nodes[0..capture.plan.count]) |node| std.debug.print(" {s}", .{@tagName(node.args)});
-            std.debug.print("\n", .{});
-        }
-        return error.AudioScheduleUnknownOperand;
-    }
     const persistent_tensor_alignment = @max(@alignOf(Buf), @alignOf(i64));
     const persistent_tensor_shape_offset = std.mem.alignForward(usize, @sizeOf(Buf), @alignOf(i64));
 
@@ -23731,20 +23395,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         for (tensor.shape(), shape) |d, *dest| dest.* = d;
         buf.* = .{ .cache_identity = nextPreparedValueIdentity(), .data = @as([*]f32, @ptrFromInt(@alignOf(f32)))[0..0], .allocator = a, .owned = false, .logical_shape = shape, .metal_tensor = tensor, .integer_storage = tensor.dtype != .f32 };
         return @ptrCast(buf);
-    }
-    fn wrapOwnedMetalPersistentTensor(tensor: MetalTensor) !CT {
-        errdefer {
-            var owned = tensor;
-            owned.deinit();
-        }
-        return wrapMetalPersistentTensor(tensor);
-    }
-
-    /// Reserve the SDK payload, root reference and all views together.
-    fn metalAudioArenaBank(self: *MetalCompute, owner: *PreparedTensorStorage, bytes: usize, wrapper_bytes: usize) !?MetalTensor {
-        const bank = (try self.allocateMetalPersistentBank(owner, bytes, false, wrapper_bytes)) orelse return null;
-        owner.drop_ct = dropMetalPersistentTensor;
-        return bank;
     }
 
     fn audioPlanAllocationBound(device: metal_tensor_mod.StandaloneDevice, bytes: usize, mode: metal_tensor_mod.StorageMode) ?usize {
@@ -23814,479 +23464,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         committed = true;
         return tensor;
     }
-    pub const FundedAudioBank = struct {
-        tensor: MetalTensor,
-        charge: *retirement.Charge,
-        data: *WeightStore,
-        logical_bytes: usize,
-        wrapper_bytes: usize,
 
-        pub fn discardAfterResume(self: *FundedAudioBank) void {
-            self.data.prefetch.lock();
-            self.data.tier_cache.?.noteLogicalPhysicalOwnerRemovalForTier(.backend, self.logical_bytes);
-            self.data.prefetch.unlock();
-            self.tensor.deinit();
-            self.charge.deferCacheCreatorDrop() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            self.* = undefined;
-        }
-
-        pub fn discardOutsideExecution(self: *FundedAudioBank) !void {
-            const data = self.data;
-            self.deinitOutsideExecution();
-            retirement.pollRetirementChargesCPU();
-            try data.tier_cache.?.flushReleasedOutsideExecution();
-        }
-
-        fn deinitOutsideExecution(self: *FundedAudioBank) void {
-            self.data.prefetch.lock();
-            self.data.tier_cache.?.noteLogicalPhysicalOwnerRemovalForTier(.backend, self.logical_bytes);
-            self.data.prefetch.unlock();
-            self.tensor.deinit();
-            self.charge.release();
-            self.* = undefined;
-        }
-    };
-
-    fn fundAudioBankOutsideExecution(self: *MetalCompute, bytes: usize, mode: metal_tensor_mod.StorageMode, wrapper_bytes: usize, pin: *const @import("../runtime/tier/admission_domain.zig").Pin) !FundedAudioBank {
-        const cache_mod = @import("../runtime/tier/cache.zig");
-        const cache = if (self.data.tier_cache) |*value| value else return error.MissingCacheRetirementDomain;
-        const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalUnavailable;
-        const device = metal_tensor_mod.StandaloneDevice.retain(runtime) orelse return error.MetalUnavailable;
-        defer device.release();
-        if (bytes % @sizeOf(f32) != 0) return error.InvalidPhysicalAllocation;
-        const elements = std.math.cast(i32, bytes / @sizeOf(f32)) orelse return error.InvalidPhysicalAllocation;
-        const physical = audioPlanAllocationBound(device, bytes, mode) orelse return error.InvalidPhysicalAllocation;
-        const Native = struct {
-            extern fn antfly_metal_retirement_arena_requested_bytes(usize, usize) usize;
-        };
-        const witnesses = Native.antfly_metal_retirement_arena_requested_bytes(3, 1);
-        if (witnesses == 0) return error.InvalidResourceRetirement;
-        const headers = try std.math.add(usize, metal_tensor_mod.device_buffer_ref_bytes, wrapper_bytes);
-        const metadata = try std.math.add(usize, headers, try std.math.add(usize, witnesses, try retirement.PreparedCharge.requestedMetadataBytes(1)));
-
-        self.data.prefetch.lock();
-        var growth = cache.snapshotPhysicalGrowthLocked(metadata, bytes, physical) catch |err| {
-            self.data.prefetch.unlock();
-            return err;
-        };
-        self.data.prefetch.unlock();
-        defer growth.finishOutsideExecution();
-        try growth.fundOutsideExecution(pin);
-        try growth.validatePhysicalBacking();
-        var shell = try retirement.PreparedCharge.prepareForBackend(.metal, 1, 1);
-        defer shell.destroyUnused();
-
-        var tensor = try MetalTensor.deviceAllocateUnpublishedBank(std.heap.c_allocator, runtime, device, bytes, mode, &.{elements});
-        var pending_backings: ?[2]cache_mod.PhysicalBacking = null;
-        var pending_charge: ?*retirement.Charge = null;
-        var logical_published = false;
-        errdefer {
-            if (logical_published) {
-                self.data.prefetch.lock();
-                cache.noteLogicalPhysicalOwnerRemovalForTier(.backend, bytes);
-                self.data.prefetch.unlock();
-            }
-            tensor.deinit();
-            if (pending_charge) |charge| charge.release();
-            if (pending_backings) |parts| for (parts) |part| part.releaseAfterMetadataDeathOutsideExecution();
-        }
-        const actual = metal_runtime.antfly_metal_buffer_allocated_size(tensor.deviceHandle());
-        if (actual < bytes or actual > physical) return error.PhysicalAllocationSizeChanged;
-
-        self.data.prefetch.lock();
-        growth.commit() catch |err| {
-            self.data.prefetch.unlock();
-            return err;
-        };
-        pending_backings = growth.retainCommittedPhysicalBackings();
-        self.data.prefetch.unlock();
-        logical_published = true;
-        const charge = try shell.armCacheBackings(&pending_backings);
-        pending_charge = charge;
-        const handle = tensor.deviceHandle() orelse return error.InvalidPhysicalAllocation;
-        try metal_runtime.attachStandaloneRetirement(charge, &.{handle}, retirement.Queue.init(), false, retirement.pollRetirementChargesCPU);
-        return .{ .tensor = tensor, .charge = charge, .data = self.data, .logical_bytes = bytes, .wrapper_bytes = wrapper_bytes };
-    }
-
-    fn audioFreezePlan(self: *MetalCompute, plan: *audio_tape.Plan) !void {
-        const bytes = try plan.learnedMetadataBytes();
-        const cache = if (self.data.tier_cache) |*v| v else return error.AudioScheduleAdmission;
-        self.data.prefetch.lock();
-        cache.reserve(.host, bytes) catch |err| {
-            self.data.prefetch.unlock();
-            return err;
-        };
-        self.data.prefetch.unlock();
-        errdefer {
-            self.data.prefetch.lock();
-            cache.noteRelease(.host, bytes);
-            self.data.prefetch.unlock();
-        }
-        try plan.freezeLearnedMetadata(bytes);
-    }
-    const audio_schedule_bank_limit = 64 * 1024 * 1024;
-
-    fn audioTryPrepare(self: *MetalCompute, plan: *audio_tape.Plan, defer_arena: bool) !void {
-        if (self.provider_impl.audio_schedule_clock < plan.retry_after) return;
-        if (plan.prepared) {
-            if (defer_arena) return;
-            const request = (try plan.scratchUpgrade(self.provider_impl.audio_schedule_clock, audio_schedule_bank_limit)) orelse return;
-            self.audioUpgradeInputWorkspace(plan, request, null) catch |err| {
-                plan.deferArenaRetry(self.provider_impl.audio_schedule_clock);
-                switch (err) {
-                    error.OutOfMemory, error.MetalBufferAllocFailed, error.AudioScheduleAdmission => return,
-                    else => return err,
-                }
-            };
-            return;
-        }
-        self.audioPreparePlan(plan, defer_arena) catch |err| {
-            if (err != error.AudioScheduleAdmission or !plan.bindings_ready or plan.arena != null) self.audioUnpreparePlan(plan);
-            plan.deferArenaRetry(self.provider_impl.audio_schedule_clock);
-            switch (err) {
-                error.MemoryBudgetExceeded, error.ResourceTemporarilyUnavailable, error.OutOfMemory, error.MetalBufferAllocFailed, error.AudioScheduleAdmission => return,
-                else => return err,
-            }
-        };
-        if (!plan.prepared) return;
-        plan.selection = .{};
-        plan.retry_delay = 1;
-        if (plan.arena_recipe.workspaceBytes(plan.workspaces.len, plan.count, audio_schedule_bank_limit) != 0 and plan.input_workspace_bytes == 0) plan.retry_after = self.provider_impl.audio_schedule_clock + 1;
-    }
-
-    /// A refused optional tail can recover without dropping the active output
-    /// bank, resetting selection history or invalidating queued old commands.
-    /// Stage every quota and view before publishing the complete scratch bank.
-    fn audioUpgradeInputWorkspace(self: *MetalCompute, plan: *audio_tape.Plan, request: audio_tape.Plan.ArenaRequest, funded: ?*FundedAudioBank) !void {
-        var views: [audio_tape.instruction_capacity]?CT = @splat(null);
-        var staged: PreparedTensorStorage = .{ .outputs = views[0..plan.count] };
-        var staged_bank: ?CT = null;
-        errdefer {
-            staged.deinit();
-            if (staged_bank) |tensor| dropMetalPersistentTensor(tensor);
-            if (self.data.tier_cache) |*cache| {
-                self.data.prefetch.lock();
-                defer self.data.prefetch.unlock();
-                staged.refundLocked(cache);
-            }
-        }
-        // Quote every wrapper before touching the SDK. A denied host
-        // reservation leaves both the old arena and the driver untouched.
-        const wrapper_bytes = try audioArenaWrapperBytes(request.views);
-        const bank = if (funded) |candidate| funded_bank: {
-            const current = (try plan.scratchUpgrade(self.provider_impl.audio_schedule_clock +| 1, audio_schedule_bank_limit)) orelse return error.AudioScheduleRouteChanged;
-            if (!std.meta.eql(request, current) or candidate.data != self.data or candidate.logical_bytes != request.bytes or candidate.wrapper_bytes != wrapper_bytes) return error.AudioScheduleRouteChanged;
-            staged.drop_ct = dropMetalPersistentTensor;
-            break :funded_bank try candidate.tensor.retainedCopy();
-        } else (try self.metalAudioArenaBank(&staged, request.bytes, wrapper_bytes)) orelse return error.AudioScheduleAdmission;
-        staged_bank = try wrapOwnedMetalPersistentTensor(bank);
-        for (plan.nodes[0..plan.count], 0..) |*node, i| if (try plan.arena_recipe.workspaceView(node, .separate)) |region| {
-            staged.outputs[i] = try wrapOwnedMetalPersistentTensor(try bank.retainedView(region.offset, region.bytes, &region.shape));
-        };
-        const host = try std.math.add(usize, plan.storage.host_bytes, staged.host_bytes);
-        const backend = try std.math.add(usize, plan.storage.backend_bytes, staged.backend_bytes);
-        @memcpy(plan.workspaces, staged.outputs);
-        plan.input_workspace_bank = staged_bank;
-        if (plan.storage.drop_ct == null) plan.storage.drop_ct = staged.drop_ct;
-        plan.input_workspace_bytes = request.bytes;
-        plan.storage.host_bytes = host;
-        plan.storage.backend_bytes = backend;
-        if (funded) |candidate| {
-            plan.input_workspace_charge = candidate.charge;
-            candidate.tensor.deinit();
-            candidate.* = undefined;
-        }
-        plan.retry_delay = 1;
-    }
-    fn audioUnpreparePlan(self: *MetalCompute, plan: *audio_tape.Plan) void {
-        const arena_bytes = plan.arena_size;
-        const scratch_bytes = plan.input_workspace_bytes;
-        plan.dropPrepared();
-        if (self.data.tier_cache) |*cache| {
-            self.data.prefetch.lock();
-            defer self.data.prefetch.unlock();
-            plan.retireFundedArenasLocked(cache, arena_bytes, scratch_bytes);
-            cache.noteRelease(.host, plan.storage.host_bytes - plan.metadata_bytes);
-            cache.noteRelease(.backend, plan.storage.backend_bytes);
-        }
-        plan.storage.host_bytes = plan.metadata_bytes;
-        plan.storage.backend_bytes = 0;
-        plan.arena_size = 0;
-        plan.arena_recipe = .{};
-        plan.storage.drop_ct = null;
-        plan.prepared = false;
-        plan.bindings_ready = false;
-        for (plan.constants[0..plan.constant_count]) |*c| c.required = true;
-        for (plan.nodes[0..plan.count]) |*node| {
-            node.prepared_slot = null;
-            node.arena_offset = null;
-        }
-    }
-    fn audioPreparePlan(self: *MetalCompute, plan: *audio_tape.Plan, defer_arena: bool) !void {
-        if (!plan.bindings_ready) try self.audioPrepareBindings(plan);
-        if (defer_arena) {
-            if (try plan.initialArena(audio_schedule_bank_limit)) |request| {
-                if (request.bytes != 0) return;
-            }
-        }
-        try self.audioPrepareInitialArena(plan, null);
-        plan.prepared = true;
-    }
-
-    fn audioPrepareBindings(self: *MetalCompute, plan: *audio_tape.Plan) !void {
-        const p = self.provider_impl;
-        const cb = self.computeBackend();
-        // Bind only model-owned immutable slots. Request-local slots are never
-        // published into a schedule and may still use the normal named route.
-        for (plan.nodes[0..plan.count]) |*node| {
-            try cb.checkExecutionControl();
-            const dims = node.linearDimensions() orelse continue;
-            switch (node.args) {
-                .linearNoBias, .clippedLinear => {
-                    const id: u16 = switch (node.args) {
-                        .linearNoBias => |a| a.weight,
-                        .clippedLinear => |a| a.weight,
-                        else => unreachable,
-                    };
-                    for (plan.constants[0..plan.constant_count]) |c| if (c.id == id and !c.model) {
-                        if (p.lookupLinearCache(c.name[0..c.len])) |entry| {
-                            if (entry.in_dim == dims.in_dim and entry.out_dim == dims.out_dim and metal_runtime.decoderRuntimeLinearSlotPrepared(p, entry.slot, dims.in_dim, dims.out_dim)) node.prepared_slot = entry.slot;
-                        }
-                        break;
-                    };
-                },
-                .linearPackedNamed => |a| {
-                    var names: [3][]const u8 = undefined;
-                    for (0..a.name_count) |i| names[i] = a.names_storage[i][0..a.names_lengths[i]];
-                    const joined = try std.mem.join(self.allocator, "|", names[0..a.name_count]);
-                    defer self.allocator.free(joined);
-                    const key = try std.mem.concat(self.allocator, u8, &.{ joined, ".linear.weight" });
-                    defer self.allocator.free(key);
-                    if (p.lookupLinearCache(key)) |entry| if (entry.in_dim == dims.in_dim and entry.out_dim == dims.out_dim and metal_runtime.decoderRuntimeLinearSlotPrepared(p, entry.slot, dims.in_dim, dims.out_dim)) {
-                        node.prepared_slot = entry.slot;
-                    };
-                },
-                else => {},
-            }
-        }
-        plan.resolveRequiredConstants();
-        var offsets: [512]usize = @splat(0);
-        var counts: [512]usize = @splat(0);
-        var total: usize = 0;
-        for (plan.constants[0..plan.constant_count], 0..) |c, i| {
-            if (!c.required or c.model) continue;
-            try cb.checkExecutionControl();
-            const weight = try getWeightOp(self, c.name[0..c.len]);
-            defer freeOp(self, weight);
-            const n = bufElemCount(toBuf(weight));
-            // Only small immutable coefficients get a new packed snapshot.
-            // Matrix weights remain in their existing model-owned slots.
-            if (n == 0 or n > 16384) continue;
-            offsets[i] = total;
-            counts[i] = n;
-            total = try std.math.add(usize, total, std.mem.alignForward(usize, n, 64));
-        }
-        var storage: ?MetalTensor = null;
-        defer if (storage) |*mt| mt.deinit();
-        if (total > 0 and total <= 1024 * 1024) {
-            storage = (try self.metalPersistentBuffer(&plan.storage, total * 4, true)) orelse return error.AudioScheduleAdmission;
-            const mapped = try storage.?.beginUnpublishedF32Initialization();
-            @memset(mapped, 0);
-            for (plan.constants[0..plan.constant_count], 0..) |c, i| if (counts[i] > 0) {
-                try cb.checkExecutionControl();
-                const weight = try getWeightOp(self, c.name[0..c.len]);
-                defer freeOp(self, weight);
-                const data = try toFloat32Op(self, weight, self.allocator);
-                defer self.allocator.free(data);
-                if (data.len != counts[i]) return error.AudioScheduleInvalid;
-                @memcpy(mapped[offsets[i]..][0..counts[i]], data);
-            };
-        }
-        for (plan.constants[0..plan.constant_count], 0..) |*c, i| {
-            if (!c.required) continue;
-            var tensor: ?MetalTensor = null;
-            if (c.model) {
-                if (p.embeddinggemma2_constant_cache.getPtr(c.name[0..c.len])) |entry| tensor = try entry.tensor.retainedCopy();
-            } else if (storage != null and counts[i] > 0) {
-                const weight = try getWeightOp(self, c.name[0..c.len]);
-                defer freeOp(self, weight);
-                var shape: [metal_tensor_mod.max_dims]i32 = undefined;
-                const logical = toBuf(weight).logical_shape orelse continue;
-                if (logical.len > shape.len) continue;
-                for (logical, 0..) |d, j| shape[j] = @intCast(d);
-                tensor = try storage.?.retainedView(offsets[i] * 4, counts[i] * 4, shape[0..logical.len]);
-            }
-            if (tensor) |mt| {
-                c.bound = self.metalPersistentTensor(&plan.storage, mt) catch |err| {
-                    var owned = mt;
-                    owned.deinit();
-                    return err;
-                };
-            }
-        }
-        plan.arena_recipe = try plan.arenaLayout();
-        plan.bindings_ready = true;
-    }
-
-    fn audioArenaWrapperBytes(views: usize) !usize {
-        return std.math.add(usize, persistentTensorBytes(1), try std.math.mul(usize, views, persistentTensorBytes(2)));
-    }
-
-    fn audioPrepareInitialArena(self: *MetalCompute, plan: *audio_tape.Plan, funded: ?*FundedAudioBank) !void {
-        const recipe = plan.arena_recipe;
-        // Preserve the previous output-bank eligibility and admission fallback.
-        // Optional clamp scratch must not evict an otherwise fitting bank.
-        if (try plan.initialArena(audio_schedule_bank_limit)) |request| {
-            const output_headers = try audioArenaWrapperBytes(request.output_views);
-            var selected = request;
-            const output_only = request.outputOnly();
-            const headers = try audioArenaWrapperBytes(try std.math.add(usize, request.output_views, request.workspace_views));
-            var bank: ?MetalTensor = null;
-            if (funded) |candidate| {
-                if (plan.arena != null or candidate.data != self.data) return error.AudioScheduleRouteChanged;
-                if (candidate.logical_bytes != request.bytes or candidate.wrapper_bytes != headers) {
-                    const fallback = output_only orelse return error.AudioScheduleRouteChanged;
-                    if (candidate.logical_bytes != fallback.bytes or candidate.wrapper_bytes != output_headers) return error.AudioScheduleRouteChanged;
-                    selected = fallback;
-                }
-                bank = try candidate.tensor.retainedCopy();
-                plan.storage.drop_ct = dropMetalPersistentTensor;
-            } else {
-                if (request.bytes != 0) bank = try self.metalAudioArenaBank(&plan.storage, request.bytes, headers);
-                if (bank == null) if (output_only) |fallback| {
-                    selected = fallback;
-                    bank = try self.metalAudioArenaBank(&plan.storage, selected.bytes, output_headers);
-                };
-            }
-            if (bank) |mt| {
-                plan.arena = try wrapOwnedMetalPersistentTensor(mt);
-                plan.arena_size = selected.bytes;
-                plan.input_workspace_bytes = selected.workspace_bytes;
-                for (plan.nodes[0..plan.count], 0..) |*node, i| if (try recipe.outputView(node)) |region| {
-                    if (plan.storage.outputs.len == 0 or plan.linear_only) continue;
-                    plan.storage.outputs[i] = try wrapOwnedMetalPersistentTensor(try mt.retainedView(region.offset, region.bytes, &region.shape));
-                };
-                if (selected.workspace_bytes != 0) for (plan.nodes[0..plan.count], 0..) |*node, i| if (try recipe.workspaceView(node, .combined)) |region| {
-                    plan.workspaces[i] = try wrapOwnedMetalPersistentTensor(try mt.retainedView(region.offset, region.bytes, &region.shape));
-                };
-                if (funded) |candidate| {
-                    plan.arena_charge = candidate.charge;
-                    candidate.tensor.deinit();
-                    candidate.* = undefined;
-                }
-            } else if (request.output_only_bytes != 0) return error.AudioScheduleAdmission;
-        }
-    }
-    fn audioArenaViewOp(ctx: *anyopaque, arena: CT, offset: usize, bytes: usize, shape: [2]i32) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const mt = denseDeviceF32(arena) orelse return error.InvalidTensorShape;
-        return self.ownedDeviceView(&mt, offset, bytes, &shape);
-    }
-    fn audioNodeIntoOp(ctx: *anyopaque, raw: *const anyopaque, values: []const ?CT, output: CT) anyerror!bool {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const node: *const audio_tape.Node = @ptrCast(@alignCast(raw));
-        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
-        if (toBuf(output).metal_tensor) |*tensor| {
-            if (tensor.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
-            tensor.invalidateHostMirror();
-        }
-        const out = denseDeviceF32(output) orelse return false;
-        const V = struct {
-            fn get(v: []const ?CT, id: u16) !MetalTensor {
-                return denseDeviceF32(v[id] orelse return error.AudioScheduleInvalid) orelse error.AudioScheduleDeviceOperand;
-            }
-        };
-        // Every input was device resident when captured. A named fallback may
-        // still be host-backed when optional preparation was denied.
-        for (node.inputs[0..node.input_count]) |id| if (values[id] == null or denseDeviceF32(values[id].?) == null) return false;
-        const oh = out.deviceHandle();
-        const oo = out.deviceByteOffset();
-        const rc: c_int = switch (node.args) {
-            .rmsNorm => |a| blk: {
-                const x = try V.get(values, a.input);
-                const w = try V.get(values, a.weight);
-                if (a.dim % 4 != 0 or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) {
-                    if (!try metal_runtime.decoderRuntimeApplyRmsNormWeightDeviceInto(self.provider_impl, x, w, a.dim, a.eps, out)) return error.MetalKernelFailed;
-                    break :blk 0;
-                }
-                const p = ops.NormClampParams{ .rows = @intCast(x.elemCount() / a.dim), .dim = @intCast(a.dim), .flags = 0, .eps = a.eps, .lo = 0, .hi = 0 };
-                break :blk metal_runtime.antfly_metal_norm_clamp(runtime, x.deviceHandle(), x.deviceByteOffset(), w.deviceHandle(), w.deviceByteOffset(), &p, oh, oo);
-            },
-            .rmsNormClamped => |a| blk: {
-                const x = try V.get(values, a.input);
-                const w = try V.get(values, a.weight);
-                break :blk metal_runtime.antfly_metal_norm_clamp(runtime, x.deviceHandle(), x.deviceByteOffset(), w.deviceHandle(), w.deviceByteOffset(), &a.p, oh, oo);
-            },
-            .rmsNormResidual => |a| blk: {
-                const x = try V.get(values, a.input);
-                const w = try V.get(values, a.weight);
-                const r = try V.get(values, a.residual);
-                break :blk metal_runtime.antfly_metal_norm_residual_weight(runtime, x.deviceHandle(), x.deviceByteOffset(), w.deviceHandle(), w.deviceByteOffset(), r.deviceHandle(), r.deviceByteOffset(), x.elemCount() / a.dim, a.dim, a.eps, a.norm_scale, a.output_scale, oh, oo);
-            },
-            .clampScalar, .clampSilu => blk: {
-                const id: u16 = switch (node.args) {
-                    .clampScalar => |a| a.input,
-                    .clampSilu => |a| a.input,
-                    else => unreachable,
-                };
-                const lo: ?f32 = switch (node.args) {
-                    .clampScalar => |a| a.min_value,
-                    .clampSilu => |a| a.min_value,
-                    else => unreachable,
-                };
-                const hi: ?f32 = switch (node.args) {
-                    .clampScalar => |a| a.max_value,
-                    .clampSilu => |a| a.max_value,
-                    else => unreachable,
-                };
-                const x = try V.get(values, id);
-                if (!metal_runtime.decoderRuntimeAudioClampInto(self.provider_impl, x, out, @as(u32, @intFromBool(lo != null)) | (@as(u32, @intFromBool(hi != null)) << 1), lo orelse 0, hi orelse 0, node.args == .clampSilu)) return error.MetalKernelFailed;
-                break :blk 0;
-            },
-            .silu => |a| blk: {
-                const x = try V.get(values, a.input);
-                break :blk metal_runtime.antfly_metal_decode_runtime_apply_activation_device(runtime, @backingInt(ops.DecoderRuntimeActivationKind.silu), x.deviceHandle(), x.deviceByteOffset(), 1, x.elemCount(), oh, oo);
-            },
-            .add => |a| blk: {
-                const x = try V.get(values, a.a);
-                const y = try V.get(values, a.b);
-                if (x.elemCount() != out.elemCount() or y.elemCount() != out.elemCount()) return false;
-                break :blk metal_runtime.antfly_metal_decode_runtime_apply_add_device(runtime, x.deviceHandle(), x.deviceByteOffset(), y.deviceHandle(), y.deviceByteOffset(), out.elemCount(), oh, oo);
-            },
-            .gluRows => |a| blk: {
-                const x = try V.get(values, a.input);
-                break :blk metal_runtime.antfly_metal_decode_runtime_gemma4_audio_glu_device(runtime, x.deviceHandle(), x.deviceByteOffset(), a.rows, a.dim, oh, oo);
-            },
-            .depthwiseCausalConv1d => |a| blk: {
-                const x = try V.get(values, a.input);
-                const w = try V.get(values, a.weight);
-                break :blk metal_runtime.antfly_metal_decode_runtime_gemma4_audio_dwconv_device(runtime, x.deviceHandle(), x.deviceByteOffset(), w.deviceHandle(), w.deviceByteOffset(), a.rows, a.dim, a.kernel_size, oh, oo, null, 0);
-            },
-            .depthwiseCausalConv1dSegmented => |a| blk: {
-                const x = try V.get(values, a.input);
-                const w = try V.get(values, a.weight);
-                const starts = try V.get(values, a.starts);
-                break :blk metal_runtime.antfly_metal_decode_runtime_gemma4_audio_dwconv_device(runtime, x.deviceHandle(), x.deviceByteOffset(), w.deviceHandle(), w.deviceByteOffset(), a.rows, a.dim, a.kernel_size, oh, oo, starts.deviceHandle(), starts.deviceByteOffset());
-            },
-            .gemma4AudioLocalAttention => |a| blk: {
-                const q = try V.get(values, a.q);
-                const k = try V.get(values, a.k);
-                const v = try V.get(values, a.v);
-                const rel = try V.get(values, a.rel);
-                const scales = try V.get(values, a.q_dim_scales);
-                const valid = try V.get(values, a.valid);
-                const p = metal_runtime.RawGemma4AudioAttentionParams{ .rows = @intCast(a.params.rows), .hidden = @intCast(a.params.hidden), .heads = @intCast(a.params.heads), .head_dim = @intCast(a.params.head_dim), .chunk = @intCast(a.params.chunk), .context_left = @intCast(a.params.context_left), .context = @intCast(a.params.context), .k_scale = a.params.k_scale, .logit_cap = a.params.logit_cap, .invalid_value = a.params.invalid_value, .reserved = @as(u32, @intFromBool(a.params.exclude_farthest_key)) | (@as(u32, @intFromBool(a.params.segmented)) << 1), .qkv_stride = if (a.params.packed_qkv) @intCast(a.params.hidden * 3) else 0, .qkv_flags = a.params.packed_clamp_flags, .qkv_bounds = a.params.packed_bounds };
-                break :blk metal_runtime.antfly_metal_decode_runtime_gemma4_audio_local_attention_device(runtime, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), rel.deviceHandle(), rel.deviceByteOffset(), scales.deviceHandle(), scales.deviceByteOffset(), valid.deviceHandle(), valid.deviceByteOffset(), &p, oh, oo);
-            },
-            .sliceLastDim => |a| blk: {
-                const x = try V.get(values, a.tensor);
-                break :blk metal_runtime.antfly_metal_buffer_slice_last_dim_2d(runtime, x.deviceHandle(), x.deviceByteOffset(), @intCast(x.dim(0)), @intCast(x.dim(1)), a.start, a.stop - a.start, oh, oo);
-            },
-            else => return false,
-        };
-        if (rc != 0) return error.MetalKernelFailed;
-        return true;
-    }
     fn audioPreparedLinearOp(ctx: *anyopaque, request: *const ops.AudioPreparedLinearRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const input = request.input;
@@ -24316,17 +23494,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     // The plan retains the scratch throughout ordinary frame encoding.
     // Ordered encoders track the reuse dependency on the same Metal buffer.
-    fn audioEagerClampWorkspace(self: *const MetalCompute, binding: *const AudioClampBinding) ?CT {
-        const plan = self.audio_eager_plan orelse return null;
-        const runtime = self.provider_impl.raw_decode_runtime;
-        if (metal_runtime.hasSubmittedFrame(runtime)) return null;
-        for (plan.workspaces) |entry| {
-            const ct = entry orelse continue;
-            const view = binding.view(ct) orelse continue;
-            if (metal_runtime.antfly_metal_audio_scratch_available(runtime, view.deviceHandle(), true) != 0) return ct;
-        }
-        return null;
-    }
 
     fn retireAudioClampBank(self: *MetalCompute) void {
         if (self.audio_clamp_bank) |*bank| {
@@ -24443,7 +23610,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     .bytes = bytes,
                     .output_bytes = output_bytes,
                 };
-                const input_workspace = request.input_workspace orelse self.audioEagerClampWorkspace(&binding);
+                const input_workspace = request.input_workspace;
                 var reused = false;
                 const target = if (input_workspace) |scratch| blk: {
                     const target = binding.view(scratch) orelse return error.InvalidPreparedProjectionWorkspace;
@@ -24476,30 +23643,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         published = true;
         return result;
     }
-    fn audioExecutionSelection(self: *const MetalCompute, key: u64, inputs: []const CT) ?struct { key: u64, policy: u8 } {
-        if (!self.require_f32_linears or self.shared_provider_lease_io == null or self.audio_capture != null or self.audio_eager_plan != null or inputs.len == 0 or inputs.len > 20 or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_AUDIO_PLAN")) return null;
-        const policy: u8 = @as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_FORCE_FUSED_LINEAR"))) |
-            (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR"))) << 1) |
-            (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_SERIAL_ATTENTION"))) << 2) |
-            (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_LINEAR_ONLY_AUDIO_ARENA"))) << 3) |
-            (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_FOLLOWUP"))) << 4) |
-            (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_PACKED_QKV"))) << 5);
-        var schedule_key = audio_tape.ScheduleKey.init(key, policy, inputs.len);
-        for (inputs, 0..) |ct, i| {
-            const mt = denseDeviceF32(ct) orelse return null;
-            schedule_key.addInput(mt.shape(), ct, inputs[0..i]);
-        }
-        return .{ .key = schedule_key.finish(), .policy = policy };
-    }
-
-    pub fn audioArenaDomainMatches(cb: *const ops.ComputeBackend, pin: *const @import("../runtime/tier/admission_domain.zig").Pin) bool {
-        if (!acceptsEmbeddingStage(cb)) return false;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const cache = if (self.data.tier_cache) |*value| value else return false;
-        self.data.prefetch.lock();
-        defer self.data.prefetch.unlock();
-        return cache.retirementDomainMatches(pin);
-    }
 
     const default_lossless_f16_linear_limit: usize = 8 * 1024 * 1024;
 
@@ -24526,299 +23669,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return scope;
     }
 
-    pub fn pendingAudioScratch(cb: *const ops.ComputeBackend, key: u64, inputs: []const CT) !?audio_tape.Plan.ArenaRequest {
-        if (!acceptsEmbeddingStage(cb)) return null;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const selection = audioExecutionSelection(self, key, inputs) orelse return null;
-        const provider = self.provider_impl;
-        for (provider.audio_schedules) |entry| {
-            const plan = entry orelse continue;
-            if (plan.key == selection.key) return plan.pendingArena(provider.audio_schedule_clock +| 1, audio_schedule_bank_limit);
-        }
-        return null;
-    }
-
-    pub fn isAudioArenaPressure(err: anyerror) bool {
-        return switch (err) {
-            error.MemoryBudgetExceeded, error.ResourceTemporarilyUnavailable, error.OutOfMemory, error.MetalBufferAllocFailed, error.AudioScheduleAdmission => true,
-            else => false,
-        };
-    }
-
-    pub fn fundAudioScratch(cb: *const ops.ComputeBackend, request: audio_tape.Plan.ArenaRequest, pin: *const @import("../runtime/tier/admission_domain.zig").Pin) !FundedAudioBank {
-        if (!acceptsEmbeddingStage(cb)) return error.UnsupportedEmbeddingStage;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const wrappers = try audioArenaWrapperBytes(request.views);
-        return self.fundAudioBankOutsideExecution(request.bytes, .private, wrappers, pin) catch |err| {
-            const initial = request.initial orelse return err;
-            if (!isAudioArenaPressure(err)) return err;
-            const fallback = initial.outputOnly() orelse return err;
-            const output_wrappers = try audioArenaWrapperBytes(fallback.output_views);
-            return self.fundAudioBankOutsideExecution(fallback.bytes, .private, output_wrappers, pin);
-        };
-    }
-
-    pub fn deferAudioScratchRetry(cb: *const ops.ComputeBackend, request: audio_tape.Plan.ArenaRequest) void {
-        if (!acceptsEmbeddingStage(cb)) return;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const provider = self.provider_impl;
-        for (provider.audio_schedules) |entry| {
-            const plan = entry orelse continue;
-            if (plan.key != request.key) continue;
-            const current = (plan.pendingArena(provider.audio_schedule_clock +| 1, audio_schedule_bank_limit) catch return) orelse return;
-            if (std.meta.eql(current, request)) plan.deferArenaRetry(provider.audio_schedule_clock);
-            return;
-        }
-    }
-
-    pub fn publishAudioScratch(cb: *const ops.ComputeBackend, request: audio_tape.Plan.ArenaRequest, bank: *FundedAudioBank) !bool {
-        if (!acceptsEmbeddingStage(cb)) return error.UnsupportedEmbeddingStage;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        for (self.provider_impl.audio_schedules) |entry| {
-            const plan = entry orelse continue;
-            if (plan.key != request.key) continue;
-            if (request.initial != null) {
-                const current = (try plan.pendingArena(self.provider_impl.audio_schedule_clock +| 1, audio_schedule_bank_limit)) orelse return false;
-                if (!std.meta.eql(request, current)) return false;
-                self.audioPrepareInitialArena(plan, bank) catch |err| {
-                    self.audioUnpreparePlan(plan);
-                    return err;
-                };
-                plan.prepared = true;
-                plan.selection = .{};
-                plan.retry_delay = 1;
-                return true;
-            }
-            self.audioUpgradeInputWorkspace(plan, request, bank) catch |err| switch (err) {
-                error.AudioScheduleRouteChanged => return false,
-                else => return err,
-            };
-            return true;
-        }
-        return false;
-    }
-
-    /// One plan may sample a frame that was empty when the plan began.
-    /// Keep only cache identity across submission so eviction cannot leave a
-    /// dangling plan pointer or train its replacement.
-    const AudioFrameTrial = struct { key: u64, stamp: u64, submits: u64, replay: bool };
-
-    fn submitTrackedAudioFrame(self: *MetalCompute, runtime: *metal_runtime.RawMetalDecodeRuntime) !void {
-        const trial = self.audio_encoding_trial;
-        self.audio_encoding_trial = null;
-        const valid = if (trial) |sample| metal_runtime.runtimeMemorySnapshot(runtime).frame_submit_count == sample.submits else false;
-        try metal_runtime.submitFrame(runtime);
-        self.audio_submitted_trial = if (valid) trial else null;
-    }
-
-    fn waitTrackedAudioFrame(self: *MetalCompute, runtime: *metal_runtime.RawMetalDecodeRuntime) !void {
-        const trial = self.audio_submitted_trial;
-        self.audio_submitted_trial = null;
-        try metal_runtime.waitFrame(runtime);
-        const sample = trial orelse return;
-        for (self.provider_impl.audio_schedules) |entry| {
-            const plan = entry orelse continue;
-            if (plan.key == sample.key and plan.stamp == sample.stamp) {
-                const gpu_ns = metal_runtime.lastFrameGpuNanos(runtime);
-                // Keep a measured loss out of the request tail while still
-                // rechecking long-lived frame recipes periodically.
-                plan.frame_selection.recordCompletedFrame(sample.replay, gpu_ns, 255);
-                if (audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_AUDIO_STATS"))
-                    std.debug.print("metal_audio_schedule completed_frame replay={} gpu_ns={d} eager_samples={d} replay_samples={d}\n", .{ sample.replay, gpu_ns, plan.frame_selection.eager_count, plan.frame_selection.replay_count });
-                break;
-            }
-        }
-    }
-
-    fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: ops.ComputeBackend.AudioDispatch) anyerror!?CT {
-        const cleanup = dispatch.cleanup;
-        const defer_arena = dispatch.defer_arena;
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const observation = @import("../execution/runtime_observation.zig");
-        const selection = audioExecutionSelection(self, key, inputs) orelse {
-            if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.selector_declined);
-            return null;
-        };
-        const p = self.provider_impl;
-        p.audio_schedule_clock += 1;
-        const k = selection.key;
-        var entry: ?*audio_tape.Plan = null;
-        var victim: usize = 0;
-        for (p.audio_schedules, 0..) |candidate, i| {
-            if (candidate) |plan| {
-                if (plan.key == k) {
-                    entry = plan;
-                    break;
-                }
-            }
-            if (candidate == null or (p.audio_schedules[victim] != null and candidate.?.stamp < p.audio_schedules[victim].?.stamp)) victim = i;
-        }
-        const recurrent = p.audio_schedule_history.observe(k, p.audio_schedule_clock);
-        if (entry == null) {
-            if (!recurrent) {
-                if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.waiting_for_reuse);
-                return null;
-            }
-            if (p.audio_schedules[victim]) |old| {
-                // An in-flight frame can retain an evicted plan's backing.
-                if ((!old.disabled and p.audio_schedule_clock - old.stamp < 8) or
-                    (old.chargedBackendBytes() != 0 and
-                        (metal_runtime.hasActiveFrame(p.raw_decode_runtime) or metal_runtime.hasSubmittedFrame(p.raw_decode_runtime))))
-                {
-                    if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.cache_slot_busy);
-                    return null;
-                }
-            }
-
-            self.data.prefetch.lock();
-            defer self.data.prefetch.unlock();
-            const cache = if (self.data.tier_cache) |*v| v else {
-                if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.cache_owner_unavailable);
-                return null;
-            };
-            if (p.embeddinggemma2_cache_admission) |bound| {
-                if (bound != cache) {
-                    if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.cache_owner_unavailable);
-                    return null;
-                }
-            }
-            cache.reserve(.host, @sizeOf(audio_tape.Plan)) catch {
-                if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.metadata_allocation_declined);
-                return null;
-            };
-            const plan = std.heap.c_allocator.create(audio_tape.Plan) catch {
-                cache.noteRelease(.host, @sizeOf(audio_tape.Plan));
-                if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.metadata_allocation_declined);
-                return null;
-            };
-            plan.* = .{ .key = k, .linear_only = selection.policy & 8 != 0 };
-            // Keep the warm schedule usable until its replacement is funded
-            // and initialized. A declined cold request still runs eagerly.
-            _ = p.dropAudioSchedule(victim);
-            p.audio_schedules[victim] = plan;
-            p.embeddinggemma2_cache_admission = cache;
-            entry = plan;
-        }
-        const plan = entry.?;
-        plan.stamp = p.audio_schedule_clock;
-        if (plan.disabled) {
-            if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.disabled_schedule);
-            return null;
-        }
-        // History has already observed this shape on an ordinary invocation.
-        // Record the recurrent invocation immediately; only completed trials
-        // participate in the policy that chooses eager encoding or replay.
-        const cb = self.computeBackend();
-        if (plan.ready) {
-            try self.audioTryPrepare(plan, defer_arena);
-            if (defer_arena and !plan.prepared) {
-                if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.awaiting_preparation);
-                return try run(context, inputs);
-            }
-            const runtime = p.raw_decode_runtime;
-            const inside_frame = metal_runtime.hasActiveFrame(runtime);
-            const exclusive_frame = inside_frame and !metal_runtime.activeFrameHasWork(runtime);
-            const replay = if (!inside_frame) plan.selection.useReplay() else if (exclusive_frame) plan.frame_selection.useReplay() else false;
-            const frame_trial: ?AudioFrameTrial = if (exclusive_frame and plan.frame_selection.sampling) .{
-                .key = plan.key,
-                .stamp = plan.stamp,
-                .submits = metal_runtime.runtimeMemorySnapshot(runtime).frame_submit_count,
-                .replay = replay,
-            } else null;
-            if (inside_frame) self.audio_encoding_trial = null;
-            var out: CT = undefined;
-            const stats = audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_AUDIO_STATS");
-            const start = if (!inside_frame or stats) platform.time.monotonicNs() else 0;
-            const before_encoders = if (stats) metal_runtime.runtimeMemorySnapshot(p.raw_decode_runtime).compute_encoder_count else 0;
-            if (replay) {
-                const previous_scope = metal_runtime.antfly_metal_audio_replay_scope(p.raw_decode_runtime, 1);
-                defer _ = metal_runtime.antfly_metal_audio_replay_scope(p.raw_decode_runtime, previous_scope);
-                const scope = if (metal_runtime.hasActiveFrame(p.raw_decode_runtime)) try self.beginPlannedGraphScopeForSelf(.ffn) else PlannedGraphScope{};
-                var ended = false;
-                defer if (!ended) self.abortPlannedGraphScopeForSelf(scope);
-                out = try plan.replay(&cb, inputs, cleanup);
-                errdefer freeWithCleanupOp(ctx, out, cleanup);
-                ended = true;
-                try self.endPlannedGraphScopeForSelf(scope);
-            } else {
-                if (plan.input_workspace_bytes != 0) self.audio_eager_plan = plan;
-                defer self.audio_eager_plan = null;
-                out = try run(context, inputs);
-            }
-            const elapsed = if (!inside_frame or stats) platform.time.monotonicNs() -| start else 0;
-            if (inside_frame) {
-                self.audio_encoding_trial = frame_trial;
-            } else if (!metal_runtime.hasSubmittedFrame(runtime) and !metal_runtime.hasActiveFrame(runtime)) {
-                plan.selection.record(replay, elapsed);
-            }
-            if (observation.kernelObservationActive()) observation.metalSerialWorkspace(replay, metal_runtime.hasActiveFrame(p.raw_decode_runtime) or metal_runtime.hasSubmittedFrame(p.raw_decode_runtime), .{
-                .planned_output_bytes = plan.arena_recipe.outputs_bytes,
-                .planned_scratch_bytes = plan.arena_recipe.input_workspace_bytes,
-                .arena_backing_bytes = plan.arena_size,
-                .bound_scratch_bytes = plan.input_workspace_bytes,
-                .charged_backend_bytes = plan.chargedBackendBytes(),
-            });
-            if (stats) std.debug.print("metal_audio_schedule replay={} replays={d} encode_ns={d} encoders={d} arena_bytes={d} input_workspace_bytes={d} backend_bytes={d} funded_arena={}\n", .{ replay, plan.replays, elapsed, metal_runtime.runtimeMemorySnapshot(p.raw_decode_runtime).compute_encoder_count -| before_encoders, plan.arena_size, plan.input_workspace_bytes, plan.chargedBackendBytes(), plan.arena_charge != null });
-            return out;
-        }
-        if (p.audio_schedule_clock < plan.retry_after) {
-            if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.learning_backoff);
-            return try run(context, inputs);
-        }
-        if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.learning);
-        var capture = audio_tape.Capture.init(plan, inputs);
-        self.audio_capture = &capture;
-        const out = run(context, inputs) catch |err| {
-            self.audio_capture = null;
-            plan.nodes = &.{};
-            plan.constants = &.{};
-            plan.count = 0;
-            plan.constant_count = 0;
-            plan.disabled = err != error.Cancelled and err != error.Timeout;
-            return err;
-        };
-        self.audio_capture = null;
-        capture.finish(out);
-        errdefer freeWithCleanupOp(ctx, out, cleanup);
-        if (plan.ready) {
-            self.audioFreezePlan(plan) catch {
-                plan.nodes = &.{};
-                plan.constants = &.{};
-                plan.count = 0;
-                plan.constant_count = 0;
-                plan.ready = false;
-                plan.retry_delay = @min(@as(u8, 64), @max(@as(u8, 8), plan.retry_delay *| 2));
-                plan.retry_after = p.audio_schedule_clock + plan.retry_delay;
-                return out;
-            };
-            try self.audioTryPrepare(plan, defer_arena);
-        } else {
-            plan.nodes = &.{};
-            plan.constants = &.{};
-            plan.count = 0;
-            plan.constant_count = 0;
-        }
-        if (audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_AUDIO_STATS")) {
-            var slots: usize = 0;
-            var bindings: usize = 0;
-            var named: usize = 0;
-            var outputs: usize = 0;
-            for (plan.storage.outputs) |ct| if (ct != null) {
-                outputs += 1;
-            };
-            for (plan.nodes[0..plan.count]) |node| if (node.prepared_slot != null) {
-                slots += 1;
-            };
-            for (plan.constants[0..plan.constant_count]) |c| {
-                if (c.bound != null) bindings += 1 else if (c.required) named += 1;
-            }
-            std.debug.print("metal_audio_schedule ready={} nodes={d} constants={d} host_bytes={d} slots={d} bindings={d} named={d} outputs={d} arena_bytes={d}\n", .{ plan.ready, plan.count, plan.constant_count, plan.storage.host_bytes, slots, bindings, named, outputs, plan.arena_size });
-        }
-        if (!plan.ready and audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-            return error.AudioScheduleUnqualified;
-        }
-        return out;
-    }
     fn audioSetControlOp(ctx: *anyopaque, control: ?@import("../execution_control.zig").InferenceExecutionControl) ?@import("../execution_control.zig").InferenceExecutionControl {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const previous = self.audio_execution_control;
@@ -25669,7 +24519,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.cancelDecoderRuntimeFrame(runtime, &active);
         }
         if (metal_runtime.hasSubmittedFrame(runtime)) return error.UnsupportedOperation;
-        try self.submitTrackedAudioFrame(runtime);
+        try metal_runtime.submitFrame(runtime);
         self.timing_stats.decoder_runtime_frame_submits += 1;
     }
 
@@ -25678,7 +24528,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return;
         if (!metal_runtime.hasSubmittedFrame(runtime)) return;
         const started_at = monotonicNowNs();
-        try self.waitTrackedAudioFrame(runtime);
+        try metal_runtime.waitFrame(runtime);
         const finished_at = monotonicNowNs();
         if (finished_at > started_at) {
             self.timing_stats.decoder_runtime_frame_wait_nanos += @intCast(finished_at - started_at);
@@ -25796,7 +24646,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn linearNoBiasIntoOp(ctx: *anyopaque, input: CT, weight: CT, output: CT, rows: usize, in_dim: usize, out_dim: usize) !bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.audio_capture != null) return false;
         if (bufElemCount(toBuf(input)) != rows * in_dim) return error.InvalidTensorShape;
         const out = toBuf(output);
         const tensor = if (out.metal_tensor) |*value| value else return false;
@@ -38540,7 +37389,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer {
             if (!success) self.timing_stats.metal_runtime_nomic_bert_pool_normalize_failures += 1;
         }
-        if (self.audio_capture != null) return null;
         if (request.batch == 0 or request.seq_len == 0 or request.hidden_size == 0 or request.batch > std.math.maxInt(i32) or request.hidden_size > std.math.maxInt(i32)) return null;
         const rows = try std.math.mul(usize, request.batch, request.seq_len);
         const elements = try std.math.mul(usize, rows, request.hidden_size);
@@ -39058,9 +37906,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             try self.flushPendingPrefillKvDeviceSeeds();
             return;
         }
-        try self.submitTrackedAudioFrame(rt);
+        try metal_runtime.submitFrame(rt);
         const started_at = monotonicNowNs();
-        try self.waitTrackedAudioFrame(rt);
+        try metal_runtime.waitFrame(rt);
         const finished_at = monotonicNowNs();
         self.timing_stats.decoder_runtime_frame_submits += 1;
         if (finished_at > started_at) {
@@ -39091,7 +37939,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     pub fn cancelDecoderRuntimeFrame(self: *MetalCompute, runtime: ?*metal_runtime.RawMetalDecodeRuntime, active: *bool) void {
         if (!active.*) return;
-        self.audio_encoding_trial = null;
         self.staged_readback = null;
         const rt = runtime orelse {
             active.* = false;
@@ -39110,7 +37957,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return false;
         const owns_frame = try self.beginDecoderRuntimeFrame(runtime);
         if (!owns_frame) return false;
-        self.audio_encoding_trial = null;
         errdefer {
             var active = true;
             self.cancelDecoderRuntimeFrame(runtime, &active);
@@ -41171,7 +40017,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn denseDecoderAvailable(ctx: *anyopaque) bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        return self.audio_capture == null and self.provider_impl.hasDecoderRuntime();
+        return self.provider_impl.hasDecoderRuntime();
     }
 
     fn denseDecoderHeldWeight(ctx: *anyopaque, model: *const anyopaque, value: CT, name: ?[]const u8) !@import("../execution/storage_ownership.zig").Plane {
@@ -42334,7 +41180,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.tensorDType = tensorDTypeOp;
         vt.tensorShape = tensorShapeOp;
         vt.tensorShapeMatches = tensorShapeMatchesOp;
-        vt.sliceLastDim = audioTapeSliceLastDim;
+        vt.sliceLastDim = sliceLastDimOp;
         vt.evalTensor = evalTensorOp;
         vt.trainingOverwriteF32 = trainingOverwriteF32Op;
         vt.trainingZeroF32 = trainingZeroF32Op;
@@ -42468,34 +41314,32 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.addLayerNormSumCentered = addLayerNormSumCenteredOp;
         vt.geluNew = geluNewOp;
         vt.relu = reluOp;
-        vt.silu = audioTapeSilu;
+        vt.silu = siluOp;
         vt.quickGelu = quickGeluOp;
         vt.sigmoid = sigmoidOp;
         vt.tanh_act = tanhOp;
         vt.concat = concatOp;
-        vt.rmsNorm = audioTapeRmsNorm;
+        vt.rmsNorm = rmsNormOp;
         vt.rmsNormBare = rmsNormBareOp;
         vt.rmsNormTriple = rmsNormTripleOp;
         vt.parallelFfnPostResidual = parallelFfnPostResidualOp;
         vt.addScalar = addScalarOp;
         vt.multiplyScalar = multiplyScalarOp;
-        vt.clampScalar = audioTapeClampScalar;
-        vt.gluRows = audioTapeGluRows;
-        vt.depthwiseCausalConv1d = audioTapeDepthwiseCausalConv1d;
-        vt.depthwiseCausalConv1dSegmented = audioTapeDepthwiseCausalConv1dSegmented;
+        vt.clampScalar = clampScalarOp;
+        vt.gluRows = gluRowsOp;
+        vt.depthwiseCausalConv1d = depthwiseCausalConv1dOp;
+        vt.depthwiseCausalConv1dSegmented = depthwiseCausalConv1dSegmentedOp;
         vt.flattenChannelsTimeFreq = flattenChannelsTimeFreqOp;
         vt.channelLayerNormRelu = channelLayerNormReluOp;
-        vt.localRelativeAttention = audioTapeGemma4AudioLocalAttention;
-        vt.regions.audio_attention.packedLocalRelative = audioTapeGemma4AudioLocalAttention;
+        vt.localRelativeAttention = gemma4AudioLocalAttentionOp;
+        vt.regions.audio_attention.packedLocalRelative = gemma4AudioLocalAttentionOp;
         vt.rmsNormAddTensor = rmsNormAddTensorOp;
         vt.rmsNormAddOutputScaleTensor = rmsNormAddOutputScaleTensorOp;
-        vt.rmsNormResidual = audioTapeRmsNormResidual;
+        vt.rmsNormResidual = rmsNormResidualOp;
         vt.modelScalarBounds = modelScalarBoundsOp;
-        vt.clampSilu = audioTapeClampSilu;
-        vt.clippedLinear = audioTapeClippedLinear;
-        vt.rmsNormClamped = audioTapeRmsNormClamped;
-        vt.audioPreparedLinear = audioPreparedLinearOp;
-        vt.audioNodeInto = audioNodeIntoOp;
+        vt.clampSilu = clampSiluOp;
+        vt.clippedLinear = clippedLinearOp;
+        vt.rmsNormClamped = rmsNormClampedOp;
         vt.embeddingRotaryPrepare = embeddingRotaryPrepareOp;
         vt.embeddingStreamedFFN = embeddingStreamedFFNOp;
         vt.embeddingGatedFFN = embeddingGatedFFNOp;
@@ -42511,10 +41355,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.embeddingModelWeight = embeddingModelWeightOp;
         vt.embeddingModelScalar = embeddingModelScalarOp;
         vt.embeddingModelLinear = embeddingModelLinearOp;
-        vt.audioArenaView = audioArenaViewOp;
         vt.regions.audio_execution.setControl = audioSetControlOp;
         vt.regions.audio_execution.storage = audioStorageOp;
-        vt.regions.audio_execution.execute = audioExecutionOp;
         vt.audioPad = audioPadOp;
         vt.spatialPoolPrepare = spatialPoolPrepareOp;
         vt.audioFrontend = audioFrontendOp;
@@ -42563,7 +41405,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.denseFfnLayerNorm = denseFfnLayerNormOp;
         vt.linearPlanned = linearPlannedOp;
         vt.linearNoBiasInto = linearNoBiasIntoOp;
-        vt.linearNoBias = audioTapeLinearNoBias;
+        vt.linearNoBias = linearNoBiasOp;
         vt.linearNoBiasPlanned = linearNoBiasPlannedOp;
         vt.loraLinearBranch = loraLinearBranchOp;
         vt.loraLinearBackward = loraLinearBackwardOp;
@@ -42610,7 +41452,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.linearTripleNoBias = linearTripleNoBiasOp;
         vt.linearTripleNoBiasNamed = linearTripleNoBiasNamedOp;
         vt.modelConstant = modelConstantOp;
-        vt.linearPackedNamed = audioTapeLinearPackedNamed;
+        vt.linearPackedNamed = linearPackedNamedOp;
         vt.rmsNormHeadsRope = rmsNormHeadsRopeOp;
         vt.rmsNormQkvHeadsRope = rmsNormQkvHeadsRopeOp;
         vt.rope = ropeOp;
@@ -42644,7 +41486,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.linearNoBiasActivationRhsProjection = linearNoBiasActivationRhsProjectionOp;
         vt.rmsNormAddRmsNormTensor = rmsNormAddRmsNormTensorOp;
         vt.runGatedDecoderBlock = runGatedDecoderBlockOp;
-        vt.add = audioTapeAdd;
+        vt.add = addOp;
         vt.multiply = multiplyOp;
         // Consume packed gate/up rows on device without separate slice buffers.
         vt.packedGeluMultiply = packedGeluMultiplyOp;
@@ -42743,13 +41585,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     const debertaEncoderLayerOp = deberta_family.debertaEncoderLayerOp;
     pub const finishDebertaEncoderLayer = deberta_family.finishDebertaEncoderLayer;
     const PreparedA4bMoeLayer = gemma4_family.PreparedA4bMoeLayer;
+    const gemma4AudioLocalAttentionOp = gemma4_family.gemma4AudioLocalAttentionOp;
     pub const prepareA4bMoeLayer = gemma4_family.prepareA4bMoeLayer;
     pub const applyPleResidual = gemma4_family.applyPleResidual;
     const observeProjectedA4bArena = gemma4_family.observeProjectedA4bArena;
     const prewarmA4bMappedLayer0Op = gemma4_family.prewarmA4bMappedLayer0Op;
     const PleReadiness = gemma4_family.PleReadiness;
     const QuantizedPlePins = gemma4_family.QuantizedPlePins;
-    const audioTapeGemma4AudioLocalAttention = gemma4_family.audioTapeGemma4AudioLocalAttention;
     const computeDecodePleVectors = gemma4_family.computeDecodePleVectors;
     const applyDecodePleLayer = gemma4_family.applyDecodePleLayer;
     const applyDecodePleLayerCt = gemma4_family.applyDecodePleLayerCt;
@@ -53852,504 +52694,6 @@ test "embeddinggemma2 Metal clipped linear selector reuses geometry across bound
     }
 }
 
-test "embeddinggemma2 Metal audio instruction schedule binds fresh inputs and reclaims metadata" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{ .backend_limit_bytes = 16 * 1024 * 1024 });
-    defer store.tier_cache.?.deinitAdmission();
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    const Run = struct {
-        cb: *const ops.ComputeBackend,
-        fn call(raw: *anyopaque, inputs: []const CT) !CT {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const sum = try self.cb.add(inputs[0], inputs[1]);
-            defer self.cb.free(sum);
-            const act = try self.cb.silu(sum);
-            defer self.cb.free(act);
-            return self.cb.add(act, act);
-        }
-    };
-    for (0..8) |request| {
-        var compute = try MetalCompute.init(a, &store, null);
-        defer compute.deinit();
-        compute.require_f32_linears = true;
-        const cb = compute.computeBackend();
-        const value: f32 = @floatFromInt(request + 1);
-        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ value, value }, &.{ 1, 2 }));
-        defer cb.free(x);
-        const y = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 1 }, &.{ 1, 2 }));
-        defer cb.free(y);
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        defer cb.decoderRuntimeCancelFrame() catch {};
-        var run = Run{ .cb = &cb };
-        var scope: @import("../execution/runtime_observation.zig").KernelScope = .{};
-        scope.begin();
-        defer if (scope.attached) {
-            _ = scope.finish();
-        };
-        const result = (try cb.audioExecution(42, &.{ x, y }, &run, Run.call)) orelse try Run.call(&run, &.{ x, y });
-        defer cb.free(result);
-        _ = scope.finish();
-        try std.testing.expect(scope.metal_serial_workspace != null);
-        const measured = scope.metal_serial_workspace.?;
-        if (request < 2) {
-            try std.testing.expect(measured.latest == null);
-            switch (request) {
-                0 => try std.testing.expectEqual(@as(u64, 1), measured.decisions.waiting_for_reuse),
-                1 => try std.testing.expectEqual(@as(u64, 1), measured.decisions.learning),
-                else => unreachable,
-            }
-        } else if (request >= 3) {
-            try std.testing.expectEqual(@as(u64, 1), measured.successful_replays + measured.successful_eager_calls);
-            try std.testing.expectEqual(@as(u64, 1), measured.callbacks_with_pending_frame);
-            const banks = measured.latest.?;
-            try std.testing.expect(banks.arena_backing_bytes >= banks.planned_output_bytes);
-            try std.testing.expect(banks.charged_backend_bytes >= banks.arena_backing_bytes);
-        }
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        const actual = try cb.toFloat32(result, a);
-        defer a.free(actual);
-        const z = value + 1;
-        for (actual) |v| try std.testing.expectApproxEqAbs(2 * z / (1 + @exp(-z)), v, 1e-5);
-        if (request >= 3) {
-            var replays: u64 = 0;
-            for (compute.provider_impl.audio_schedules) |entry| if (entry) |plan| {
-                replays += plan.replays;
-            };
-            try std.testing.expect(replays > 0);
-        }
-    }
-    // Sixteen geometries cover singleton and twelve frame groups; all bytes
-    // return under pressure. One-off geometries do not displace hot schedules.
-    {
-        var compute = try MetalCompute.init(a, &store, null);
-        defer compute.deinit();
-        compute.require_f32_linears = true;
-        const cb = compute.computeBackend();
-        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 2 }, &.{ 1, 2 }));
-        defer cb.free(x);
-        const y = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 1 }, &.{ 1, 2 }));
-        defer cb.free(y);
-        var run = Run{ .cb = &cb };
-        const Check = struct {
-            fn call(raw: ?*anyopaque) anyerror!void {
-                const n: *usize = @ptrCast(@alignCast(raw.?));
-                n.* += 1;
-                if (n.* >= 3) return error.Cancelled;
-            }
-        };
-        var checks: usize = 0;
-        for (compute.provider_impl.audio_schedules) |entry| if (entry) |plan| {
-            plan.disabled = false;
-            // The cancellation is injected inside a replay in the caller-owned frame.
-            plan.frame_selection = .{ .eager_count = 5, .replay_count = 5 };
-        };
-        var cancelled = cb;
-        cancelled.execution_control = .{ .ptr = &checks, .check_fn = Check.call, .native_call_policy = .in_process };
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        try std.testing.expectError(error.Cancelled, cancelled.audioExecution(42, &.{ x, y }, &run, Run.call));
-        try cb.decoderRuntimeCancelFrame();
-        try std.testing.expect(compute.audio_execution_control == null);
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        const retry = (try cb.audioExecution(42, &.{ x, y }, &run, Run.call)) orelse try Run.call(&run, &.{ x, y });
-        cb.free(retry);
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        // Alias relationships are part of the learned schedule contract.
-        try std.testing.expect(try cb.audioExecution(42, &.{ x, x }, &run, Run.call) == null);
-        for (100..115) |key| try std.testing.expect(try cb.audioExecution(key, &.{ x, y }, &run, Run.call) == null);
-        for (100..115) |key| if (try cb.audioExecution(key, &.{ x, y }, &run, Run.call)) |out| cb.free(out);
-        const schedules = &compute.provider_impl.audio_schedules;
-        const victim_index = for (schedules, 0..) |entry, index| {
-            if (entry) |plan| if (plan.storage.backend_bytes != 0) break index;
-        } else return error.TestUnexpectedResult;
-        const victim = schedules[victim_index].?;
-        const victim_key = victim.key;
-        const victim_bytes = victim.chargedBackendBytes();
-        victim.stamp = 0;
-        const charged_backend = store.tier_cache.?.backend_bytes;
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        try std.testing.expect(try cb.audioExecution(200, &.{ x, y }, &run, Run.call) == null);
-        try std.testing.expect(try cb.audioExecution(200, &.{ x, y }, &run, Run.call) == null);
-        try std.testing.expectEqual(victim_key, schedules[victim_index].?.key);
-        try std.testing.expectEqual(charged_backend, store.tier_cache.?.backend_bytes);
-        try cb.decoderRuntimeCancelFrame();
-        {
-            const cache = &store.tier_cache.?;
-            const host_budget = cache.budget.host_limit_bytes;
-            const charged_host = cache.host_bytes;
-            cache.budget.host_limit_bytes = charged_host;
-            defer cache.budget.host_limit_bytes = host_budget;
-            try std.testing.expect(try cb.audioExecution(200, &.{ x, y }, &run, Run.call) == null);
-            try std.testing.expectEqual(victim, schedules[victim_index].?);
-            try std.testing.expectEqual(charged_host, cache.host_bytes);
-            try std.testing.expectEqual(charged_backend, cache.backend_bytes);
-        }
-        const replacement = (try cb.audioExecution(200, &.{ x, y }, &run, Run.call)) orelse return error.TestUnexpectedResult;
-        cb.free(replacement);
-        try std.testing.expect(victim_key != schedules[victim_index].?.key);
-        try std.testing.expectEqual(charged_backend - victim_bytes + schedules[victim_index].?.chargedBackendBytes(), store.tier_cache.?.backend_bytes);
-        var count: usize = 0;
-        for (compute.provider_impl.audio_schedules) |entry| if (entry != null) {
-            count += 1;
-        };
-        try std.testing.expectEqual(@as(usize, 16), count);
-        var metadata_bytes: usize = 0;
-        for (compute.provider_impl.audio_schedules) |entry| if (entry) |plan| {
-            metadata_bytes += plan.storage.host_bytes;
-            try std.testing.expectEqual(plan.count, plan.nodes.len);
-            try std.testing.expectEqual(plan.constant_count, plan.constants.len);
-        };
-        try std.testing.expectEqual(metadata_bytes, store.tier_cache.?.host_bytes);
-    }
-    const p = store.shared_metal_native_provider.?;
-    try std.testing.expect(try p.reclaimEmbeddingGemma2Weights(.audio) > 0);
-    for (p.audio_schedules) |entry| try std.testing.expect(entry == null);
-    try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.backend_bytes);
-    try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-}
-
-test "embeddinggemma2 Metal audio replay survives fused selector eviction after partial execution" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    compute.require_f32_linears = true;
-    var table = compute.computeBackend().vtable.*;
-    const Decline = struct {
-        fn call(_: *anyopaque, _: CT, _: CT, _: ops.ClippedLinearParams) anyerror!?CT {
-            return null;
-        }
-    };
-    table.clippedLinear = Decline.call;
-    var cb = compute.computeBackend();
-    cb.vtable = &table;
-    const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 }));
-    defer cb.free(x);
-    const w = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
-    defer cb.free(w);
-    const plan = try a.create(audio_tape.Plan);
-    defer a.destroy(plan);
-    var nodes: [2]audio_tape.Node = undefined;
-    plan.* = .{ .nodes = &nodes, .count = 2, .input_count = 2, .output = 3 };
-    plan.nodes[0] = .{ .output = 2, .inputs = .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .input_count = 1, .args = .{ .silu = .{ .input = 0 } } };
-    plan.nodes[1] = .{ .output = 3, .inputs = .{ 2, 1, 0, 0, 0, 0, 0, 0 }, .input_count = 2, .args = .{ .clippedLinear = .{ .input = 2, .weight = 1, .p = .{ .rows = 1, .in_dim = 2, .out_dim = 2, .flags = 2 | 8 | 16, .input_min = 0, .input_max = 1, .output_min = 0, .output_max = 0.8 } } } };
-    plan.last_use[2] = 1;
-    try std.testing.expectError(error.AudioScheduleInvalid, plan.replay(&cb, &.{x}, .{}));
-    try std.testing.expectError(error.AudioScheduleInvalid, plan.replay(&cb, &.{ x, w, w }, .{}));
-    for (0..2) |_| {
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        defer cb.decoderRuntimeCancelFrame() catch {};
-        const out = try plan.replay(&cb, &.{ x, w }, .{});
-        defer cb.free(out);
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        const actual = try cb.toFloat32(out, a);
-        defer a.free(actual);
-        for (actual, [_]f32{ 1, 2 }) |value, input| {
-            const z = @min(@as(f32, 0.8), input / (1 + @exp(-input)));
-            try std.testing.expectApproxEqAbs(z / (1 + @exp(-z)), value, 1e-5);
-        }
-    }
-    try std.testing.expectEqual(@as(u64, 2), plan.replays);
-}
-
-test "Metal cold audio bank keeps its admission through an independent SDK retain" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
-    defer domain.release();
-    const pin = domain.pin();
-    defer pin.release();
-    var store = testMetalWeightStoreInit(a);
-    store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{});
-    defer store.tier_cache.?.deinitAdmissionWithCleanup(.{ .outside_execution = true }) catch unreachable;
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    const cache = &store.tier_cache.?;
-    try cache.configureManagedAdmissionOutsideExecution(pin.controller(), .gpu, .{}, .{});
-    try cache.installRetirementDomainOutsideExecution(&pin);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const bytes = 4096;
-    var nodes = [_]audio_tape.Node{.{
-        .prepared_slot = 0,
-        .args = .{ .clippedLinear = .{
-            .input = 0,
-            .weight = 1,
-            .p = .{ .rows = 1, .in_dim = 1024, .out_dim = 8, .flags = 1, .input_min = -1, .input_max = 1, .output_min = 0, .output_max = 0 },
-        } },
-    }};
-    var workspaces: [1]?CT = @splat(null);
-    var plan = audio_tape.Plan{
-        .prepared = true,
-        .nodes = &nodes,
-        .count = nodes.len,
-        .workspaces = &workspaces,
-        .arena_recipe = .{ .input_workspace_bytes = bytes, .total_bytes = bytes },
-    };
-    defer compute.audioUnpreparePlan(&plan);
-    const request = (try plan.scratchUpgrade(0, bytes)) orelse return error.TestUnexpectedResult;
-    const headers = MetalCompute.persistentTensorBytes(1) + MetalCompute.persistentTensorBytes(2);
-    var bank = try compute.fundAudioBankOutsideExecution(bytes, .private, headers, &pin);
-    var bank_owned = true;
-    defer if (bank_owned) bank.deinitOutsideExecution();
-    const runtime = compute.provider_impl.raw_decode_runtime;
-    const handle = metal_runtime_mod.antfly_metal_buffer_retain_external(runtime, bank.tensor.deviceHandle().?, bytes) orelse return error.TestUnexpectedResult;
-    var handle_owned = true;
-    defer if (handle_owned) metal_runtime_mod.antfly_metal_buffer_release(handle);
-    try std.testing.expectEqual(@as(usize, bytes), cache.backend_bytes);
-    const funded = pin.controller().snapshot().backend_weight_bytes;
-    try std.testing.expect(funded >= bytes);
-    plan.stamp += 1;
-    try std.testing.expectError(error.AudioScheduleRouteChanged, compute.audioUpgradeInputWorkspace(&plan, request, &bank));
-    try std.testing.expect(plan.input_workspace_charge == null and plan.workspaces[0] == null);
-    plan.stamp -= 1;
-    try compute.audioUpgradeInputWorkspace(&plan, request, &bank);
-    bank_owned = false;
-    try std.testing.expect(plan.input_workspace_charge != null and plan.workspaces[0] != null);
-    try std.testing.expectEqual(funded, plan.chargedBackendBytes());
-    compute.audioUnpreparePlan(&plan);
-    try cache.flushReleasedOutsideExecution();
-    try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
-    try std.testing.expectEqual(funded, pin.controller().snapshot().backend_weight_bytes);
-    metal_runtime_mod.antfly_metal_buffer_release(handle);
-    handle_owned = false;
-    @import("../execution/resource_retirement.zig").pollRetirementChargesCPU();
-    try cache.flushReleasedOutsideExecution();
-    try std.testing.expectEqual(@as(usize, 0), pin.controller().snapshot().backend_weight_bytes);
-
-    var outputs: [1]?CT = @splat(null);
-    plan.storage.outputs = &outputs;
-    nodes[0].prepared_slot = 0;
-    nodes[0].arena_offset = 0;
-    nodes[0].output_rows = 1;
-    nodes[0].output_dim = 8;
-    plan.arena_recipe = .{ .outputs_bytes = bytes, .input_workspace_bytes = bytes, .total_bytes = bytes * 2 };
-    plan.bindings_ready = true;
-    try compute.audioTryPrepare(&plan, true);
-    try std.testing.expect(!plan.prepared and plan.arena == null and cache.backend_bytes == 0);
-    const initial = (try plan.pendingArena(0, bytes * 2)) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(initial.initial != null);
-    const initial_headers = MetalCompute.persistentTensorBytes(1) + 2 * MetalCompute.persistentTensorBytes(2);
-    var initial_bank = try compute.fundAudioBankOutsideExecution(initial.bytes, .private, initial_headers, &pin);
-    var initial_owned = true;
-    defer if (initial_owned) initial_bank.deinitOutsideExecution();
-    try compute.audioPrepareInitialArena(&plan, &initial_bank);
-    initial_owned = false;
-    try std.testing.expect(plan.arena_charge != null and plan.storage.outputs[0] != null and plan.workspaces[0] != null);
-    try std.testing.expectEqual(@as(usize, 0), plan.storage.backend_bytes);
-    try std.testing.expectEqual(pin.controller().snapshot().backend_weight_bytes, plan.chargedBackendBytes());
-    try std.testing.expect(plan.chargedBackendBytes() >= initial.bytes);
-    compute.audioUnpreparePlan(&plan);
-    try cache.flushReleasedOutsideExecution();
-    @import("../execution/resource_retirement.zig").pollRetirementChargesCPU();
-    try cache.flushReleasedOutsideExecution();
-    try std.testing.expectEqual(@as(usize, 0), pin.controller().snapshot().backend_weight_bytes);
-}
-
-test "embeddinggemma2 Metal audio prepared storage rolls back admission and releases bindings" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{ .backend_limit_bytes = 1024 * 1024 });
-    defer store.tier_cache.?.deinitAdmission();
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const plan = try a.create(audio_tape.Plan);
-    defer a.destroy(plan);
-    const cache = &store.tier_cache.?;
-    for ([_]bool{ false, true }) |deny| {
-        plan.* = .{};
-        try cache.reserve(.host, @sizeOf(audio_tape.Plan));
-        var constants: [1]audio_tape.Constant = undefined;
-        var mt = (try compute.metalPersistentBuffer(&plan.storage, 4096, !deny)).?;
-        if (deny) {
-            cache.budget.host_limit_bytes = cache.host_bytes;
-            try std.testing.expectError(error.MemoryBudgetExceeded, compute.metalPersistentTensor(&plan.storage, mt));
-            mt.deinit();
-        } else {
-            const mapped = try mt.beginUnpublishedF32Initialization();
-            @memset(mapped, 0);
-            mapped[5] = 17;
-            try std.testing.expectError(error.InvalidPhysicalAllocation, mt.beginUnpublishedF32Initialization());
-            var readback: [1024]f32 = undefined;
-            try mt.downloadF32Into(&readback);
-            try std.testing.expectEqual(@as(f32, 17), readback[5]);
-            plan.arena = try compute.metalPersistentTensor(&plan.storage, mt);
-            plan.constant_count = 1;
-            plan.constants = &constants;
-            plan.constants[0] = .{ .id = 0, .model = true, .name = undefined, .len = 0, .bound = try compute.metalPersistentTensor(&plan.storage, try mt.retainedCopy()) };
-        }
-        compute.audioUnpreparePlan(plan);
-        try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
-        try std.testing.expectEqual(@sizeOf(audio_tape.Plan), cache.host_bytes);
-        cache.noteRelease(.host, @sizeOf(audio_tape.Plan));
-        cache.budget.host_limit_bytes = 0;
-    }
-    plan.* = .{};
-    cache.budget.backend_limit_bytes = 1;
-    try std.testing.expect(try compute.metalPersistentBuffer(&plan.storage, 4096, false) == null);
-    try std.testing.expectEqual(@as(usize, 0), cache.host_bytes);
-    try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
-}
-
-test "embeddinggemma2 Metal audio prepared slots reuse arenas without mutating returned outputs" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{});
-    defer store.tier_cache.?.deinitAdmission();
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    compute.require_f32_linears = true;
-    const cb = compute.computeBackend();
-    const width = 64;
-    var weight: [width * width]f32 = @splat(0);
-    for (0..width) |i| weight[i * width + i] = 1;
-    const w = try cb.fromFloat32Shape(&weight, &.{ width, width });
-    defer cb.free(w);
-    const bias = try cb.fromFloat32Shape(&@as([width]f32, @splat(0)), &.{width});
-    defer cb.free(bias);
-    try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = w, .bias = bias, .in_dim = width, .out_dim = width, .prefer_f32_mps_fallback = true }));
-    const plan = try a.create(audio_tape.Plan);
-    defer a.destroy(plan);
-    var nodes: [2]audio_tape.Node = undefined;
-    plan.* = .{ .nodes = &nodes, .count = 2, .input_count = 1, .output = 2 };
-    plan.nodes[0] = .{ .prepared_slot = 0, .output = 1, .inputs = .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .input_count = 1, .args = .{ .clippedLinear = .{ .input = 0, .weight = 0, .p = .{ .rows = 3, .in_dim = width, .out_dim = width, .flags = 16, .input_min = 0, .input_max = 0, .output_min = 0, .output_max = 0 } } } };
-    plan.nodes[1] = .{ .prepared_slot = 0, .output = 2, .inputs = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .input_count = 1, .args = .{ .linearNoBias = .{ .input = 1, .weight = 0, .rows = 3, .in_dim = width, .out_dim = width } } };
-    plan.last_use[1] = 1;
-    try store.tier_cache.?.reserve(.host, @sizeOf(audio_tape.Plan));
-    defer store.tier_cache.?.noteRelease(.host, @sizeOf(audio_tape.Plan));
-    defer compute.audioUnpreparePlan(plan);
-    plan.arena_recipe = try plan.arenaLayout();
-    const bytes = plan.arena_recipe.outputs_bytes;
-    try std.testing.expect(plan.nodes[0].arena_offset != null);
-    try std.testing.expect(plan.nodes[1].arena_offset == null);
-    plan.arena = try compute.metalPersistentTensor(&plan.storage, (try compute.metalPersistentBuffer(&plan.storage, bytes, false)).?);
-    var previous: ?CT = null;
-    defer if (previous) |ct| cb.free(ct);
-    for (0..3) |iteration| {
-        const value: f32 = @floatFromInt(iteration + 1);
-        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([3 * width]f32, @splat(value)), &.{ 3, width }));
-        defer cb.free(x);
-        // Also exercise the standalone prepared-slot fallback without a frame.
-        if (iteration != 2) try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        defer cb.decoderRuntimeCancelFrame() catch {};
-        const runtime = compute.provider_impl.raw_decode_runtime;
-        const previous_scope = metal_runtime_mod.antfly_metal_audio_replay_scope(runtime, 1);
-        defer _ = metal_runtime_mod.antfly_metal_audio_replay_scope(runtime, previous_scope);
-        const out = plan.replay(&cb, &.{x}, .{}) catch |err| {
-            _ = metal_runtime_mod.antfly_metal_audio_replay_scope(runtime, previous_scope);
-            return err;
-        };
-        errdefer cb.free(out);
-        // The final prepared linear is MPS and closes the encoder. Two audio
-        // kernels must reopen and share exactly one encoder afterward.
-        const before = metal_runtime_mod.runtimeMemorySnapshot(runtime).compute_encoder_count;
-        const first = (try cb.clampScalar(out, 0, null)).?;
-        defer cb.free(first);
-        const second = (try cb.clampScalar(first, 0, null)).?;
-        defer cb.free(second);
-        const after = metal_runtime_mod.runtimeMemorySnapshot(runtime).compute_encoder_count;
-        _ = metal_runtime_mod.antfly_metal_audio_replay_scope(runtime, previous_scope);
-        if (iteration != 2) try std.testing.expectEqual(@as(u64, 1), after - before);
-        if (iteration != 2) try cb.decoderRuntimeSubmitAndWaitFrame();
-        const actual = try cb.toFloat32(out, a);
-        defer a.free(actual);
-        for (actual) |v| try std.testing.expectApproxEqAbs(value / (1 + @exp(-value)), v, 1e-5);
-        if (previous) |ct| {
-            const held = try cb.toFloat32(ct, a);
-            defer a.free(held);
-            const old = value - 1;
-            for (held) |v| try std.testing.expectApproxEqAbs(old / (1 + @exp(-old)), v, 1e-5);
-            cb.free(ct);
-        }
-        previous = out;
-    }
-}
-
-test "embeddinggemma2 Metal compact audio plans recover admission and reuse intermediate descriptors" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{ .backend_limit_bytes = 1 });
-    defer store.tier_cache.?.deinitAdmission();
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    compute.require_f32_linears = true;
-    const cb = compute.computeBackend();
-    const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 }));
-    defer cb.free(x);
-    const plan = try a.create(audio_tape.Plan);
-    defer a.destroy(plan);
-    var nodes: [2]audio_tape.Node = undefined;
-    plan.* = .{ .nodes = &nodes, .count = 2, .input_count = 1, .output = 2 };
-    nodes[0] = .{ .output = 1, .output_rows = 1, .output_dim = 2, .inputs = .{ 0, 0, 0, 0, 0, 0, 0, 0 }, .input_count = 1, .args = .{ .silu = .{ .input = 0 } } };
-    nodes[1] = .{ .output = 2, .output_rows = 1, .output_dim = 2, .inputs = .{ 1, 1, 0, 0, 0, 0, 0, 0 }, .input_count = 2, .args = .{ .add = .{ .a = 1, .b = 1 } } };
-    plan.last_use[1] = 1;
-    const cache = &store.tier_cache.?;
-    try cache.reserve(.host, @sizeOf(audio_tape.Plan));
-    defer {
-        plan.deinit();
-        plan.storage.refundLocked(cache);
-    }
-    try compute.audioFreezePlan(plan);
-    try std.testing.expectEqual(@as(usize, 2), plan.nodes.len);
-    try std.testing.expect(plan.metadata_bytes < 16384);
-    try compute.audioTryPrepare(plan, false);
-    try std.testing.expect(!plan.prepared);
-    try std.testing.expectEqual(plan.metadata_bytes, cache.host_bytes);
-    cache.budget.backend_limit_bytes = 1024 * 1024;
-    compute.provider_impl.audio_schedule_clock = plan.retry_after;
-    try compute.audioTryPrepare(plan, false);
-    try std.testing.expect(plan.prepared);
-    const descriptor = plan.storage.outputs[0].?;
-    for (0..3) |_| {
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 2 });
-        compute.allocator = failing.allocator();
-        defer compute.allocator = a;
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        defer cb.decoderRuntimeCancelFrame() catch {};
-        const output = try plan.replay(&cb, &.{x}, .{});
-        defer cb.free(output);
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        const got = try cb.toFloat32(output, a);
-        defer a.free(got);
-        for (got, [_]f32{ 1, 2 }) |v, input| try std.testing.expectApproxEqAbs(2 * input / (1 + @exp(-input)), v, 1e-5);
-        try std.testing.expectEqual(descriptor, plan.storage.outputs[0].?);
-        // Only the independently owned returned tensor gets a wrapper/shape.
-        try std.testing.expectEqual(@as(usize, 2), failing.alloc_index);
-    }
-}
-
 test "embeddinggemma2 Metal indexed backbone bindings survive wrappers and yield to pressure" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
@@ -54641,63 +52985,6 @@ test "embeddinggemma2 Metal packed audio attention preserves clamps and segmente
         const actual = try cb.toFloat32(result, a);
         defer a.free(actual);
         for (expected, actual) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-6);
-    }
-}
-
-test "embeddinggemma2 Metal BF16 storage candidate completed projection comparison" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!getenvBool("ANTFLY_EMBEDDINGGEMMA2_BENCH_FFN_PRECISION") or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer store.lazy_weights.deinit(a);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const runtime = compute.provider_impl.raw_decode_runtime.?;
-    const hidden = 512;
-    const width = 4096;
-    const weights = try a.alloc(f32, hidden * width);
-    defer a.free(weights);
-    const bf16 = try a.alloc(u16, weights.len);
-    defer a.free(bf16);
-    for (weights, bf16, 0..) |*value, *bits, i| {
-        value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.125;
-        bits.* = @truncate(@as(u32, @bitCast(value.*)) >> 16);
-    }
-    const bias = try a.alloc(f32, width);
-    defer a.free(bias);
-    @memset(bias, 0);
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_prepare_linear_owned_shared(runtime, 0, weights.ptr, bias.ptr, hidden, width));
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_prefer_linear_mps(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 1, @ptrCast(bf16.ptr), bf16.len * 2, bias.ptr, hidden, width));
-    for (0..2) |slot| {
-        compute.provider_impl.raw_linear_slot_kinds[slot] = .dense;
-        compute.provider_impl.raw_linear_slots_prepared[slot] = true;
-        compute.provider_impl.raw_linear_slot_in_dims[slot] = hidden;
-        compute.provider_impl.raw_linear_slot_out_dims[slot] = width;
-    }
-    for ([_]usize{ 1, 128, 512 }) |rows| {
-        const values = try a.alloc(f32, rows * hidden);
-        defer a.free(values);
-        for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 8192)) * 0.017);
-        const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(rows), hidden }));
-        defer cb.free(input);
-        var timing: [2][7]u64 = undefined;
-        var reference: ?[]f32 = null;
-        defer if (reference) |data| a.free(data);
-        for (0..9) |iteration| for (0..2) |phase| {
-            const route = phase ^ (iteration & 1);
-            const started = @import("antfly_platform").time.monotonicNs();
-            const output = (try MetalCompute.audioPreparedLinearOp(&compute, &.{ .input = input, .slot = route, .rows = rows, .in_dim = hidden, .out_dim = width })).?;
-            defer cb.free(output);
-            const actual = try cb.toFloat32(output, a);
-            defer a.free(actual);
-            if (iteration >= 2) timing[route][iteration - 2] = @import("antfly_platform").time.monotonicNs() -| started;
-            if (route == 0 and reference == null) reference = try a.dupe(f32, actual);
-            if (reference) |data| for (data, actual) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-3);
-        };
-        for (&timing) |*samples| std.mem.sort(u64, samples, {}, std.sort.asc(u64));
-        std.debug.print("embeddinggemma2 projection_candidate rows={d} hidden=512 width=4096 f32_mps_completed_ns={d} bf16_completed_ns={d} f32_weight_bytes={d} bf16_weight_bytes={d} parity=true\n", .{ rows, timing[0][3], timing[1][3], weights.len * 4, bf16.len * 2 });
     }
 }
 
@@ -64204,163 +62491,6 @@ test "Metal prepared audio projection consumes disjoint clamp workspace after fu
     const repeat_values = try cb.toFloat32(repeat, a);
     defer a.free(repeat_values);
     try std.testing.expectEqualSlices(f32, expected, repeat_values);
-    var workspaces = [_]?CT{ input, destination, workspace };
-    var plan: audio_tape.Plan = .{ .workspaces = &workspaces, .input_workspace_bytes = bytes };
-    compute.audio_eager_plan = &plan;
-    defer compute.audio_eager_plan = null;
-    request.output = destination;
-    const synced = (try compute.encodeAudioLinear(&compute, source, &request, .staged)) orelse return error.MissingAudioProjection;
-    try std.testing.expectEqual(destination, synced);
-    const synced_values = try cb.toFloat32(synced, a);
-    defer a.free(synced_values);
-    try std.testing.expectEqualSlices(f32, expected, synced_values);
-    plan.workspaces = workspaces[2..];
-    for ([_]bool{ false, true }) |planned| {
-        try metal_runtime_mod.beginFrame(runtime);
-        errdefer metal_runtime_mod.cancelFrame(runtime) catch {};
-        const scope = if (planned) try compute.beginPlannedGraphScopeForSelf(.ffn) else MetalCompute.PlannedGraphScope{};
-        var scope_open = planned;
-        defer if (scope_open) compute.abortPlannedGraphScopeForSelf(scope);
-        const before_frames = metal_runtime_mod.frameCommandBufferCount(runtime);
-        request.output = null;
-        const first = (try compute.encodeAudioLinear(&compute, source, &request, .staged)).?;
-        defer cb.free(first);
-        const second_input = MetalCompute.denseDeviceF32(shared_output).?;
-        const second = (try compute.encodeAudioLinear(&compute, second_input, &request, .staged)).?;
-        defer cb.free(second);
-        try std.testing.expectEqual(before_frames, metal_runtime_mod.frameCommandBufferCount(runtime));
-        if (scope_open) {
-            scope_open = false;
-            try compute.endPlannedGraphScopeForSelf(scope);
-        }
-        try metal_runtime_mod.submitFrame(runtime);
-        const binding: MetalCompute.AudioClampBinding = .{
-            .input = source,
-            .output = MetalCompute.denseDeviceF32(destination).?,
-            .rows = rows,
-            .width = width,
-            .bytes = bytes,
-            .output_bytes = bytes,
-        };
-        try std.testing.expect(compute.audioEagerClampWorkspace(&binding) == null);
-        try metal_runtime_mod.waitFrame(runtime);
-        const first_values = try cb.toFloat32(first, a);
-        defer a.free(first_values);
-        const second_values = try cb.toFloat32(second, a);
-        defer a.free(second_values);
-        try std.testing.expectEqualSlices(f32, expected, first_values);
-        for (expected, second_values) |value, actual| {
-            const bounded = std.math.clamp(value, -0.5, 0.5);
-            try std.testing.expectApproxEqAbs(bounded / (1.0 + @exp(-bounded)), actual, 1e-6);
-        }
-    }
-
-    _ = observation.finish();
-    const measured = observation.metal_serial_workspace orelse return error.MissingMetalAudioScratchObservation;
-    try std.testing.expectEqual(@as(u64, 13), measured.planned_clamp_bindings);
-    try std.testing.expectEqual(@as(u64, 13 * bytes), measured.planned_clamp_bytes);
-    try std.testing.expectEqual(@as(u64, 3), measured.temporary_clamp_bindings);
-    try std.testing.expectEqual(@as(u64, 3 * bytes), measured.temporary_clamp_bytes);
-    request.output = destination;
-    request.input_workspace = input;
-    try std.testing.expectError(error.InvalidPreparedProjectionWorkspace, MetalCompute.audioPreparedLinearOp(&compute, &request));
-    request.input_workspace = destination;
-    try std.testing.expectError(error.InvalidPreparedProjectionWorkspace, MetalCompute.audioPreparedLinearOp(&compute, &request));
-    request.input_workspace = workspace;
-    request.output = input;
-    try std.testing.expectError(error.InvalidPreparedProjectionOutput, MetalCompute.audioPreparedLinearOp(&compute, &request));
-}
-
-test "Metal audio optional clamp scratch preserves a fitting output bank and funds complete recipe after pressure clears" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{});
-    defer store.tier_cache.?.deinitAdmission();
-    defer store.lazy_weights.deinit(a);
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const width = 2048;
-    const output_width = 32;
-    const weights = try a.alloc(f32, width * output_width);
-    defer a.free(weights);
-    @memset(weights, 0);
-    const weight = try cb.fromFloat32Shape(weights, &.{ output_width, width });
-    defer cb.free(weight);
-    const bias = try cb.fromFloat32Shape(&@as([output_width]f32, @splat(0)), &.{output_width});
-    defer cb.free(bias);
-    try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = weight, .bias = bias, .in_dim = width, .out_dim = output_width, .prefer_f32_mps_fallback = true }));
-    const plan = try a.create(audio_tape.Plan);
-    defer a.destroy(plan);
-    var nodes: [2]audio_tape.Node = undefined;
-    nodes[0] = .{ .output = 1, .prepared_slot = 0, .args = .{ .clippedLinear = .{ .input = 0, .weight = 0, .p = .{ .rows = 3, .in_dim = width, .out_dim = output_width, .flags = 3, .input_min = -1, .input_max = 1, .output_min = 0, .output_max = 0 } } } };
-    nodes[1] = .{ .output = 2, .output_rows = 3, .output_dim = output_width, .args = .{ .silu = .{ .input = 1 } } };
-    plan.* = .{ .nodes = &nodes, .count = 2, .input_count = 1, .output = 2 };
-    plan.last_use[1] = 1;
-    const cache = &store.tier_cache.?;
-    try cache.reserve(.host, @sizeOf(audio_tape.Plan));
-    defer {
-        plan.deinit();
-        plan.storage.refundLocked(cache);
-    }
-    try compute.audioFreezePlan(plan);
-    const recipe = try plan.arenaLayout();
-    const device = metal_tensor_mod.StandaloneDevice.retain(compute.provider_impl.raw_decode_runtime orelse return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
-    defer device.release();
-    const output_bound = MetalCompute.audioPlanAllocationBound(device, recipe.outputs_bytes, .private) orelse return error.TestUnexpectedResult;
-    const full_bound = MetalCompute.audioPlanAllocationBound(device, recipe.total_bytes, .private) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(full_bound > output_bound);
-    cache.budget.backend_limit_bytes = full_bound + output_bound;
-    cache.budget.host_limit_bytes = cache.host_bytes + metal_tensor_mod.device_buffer_ref_bytes + MetalCompute.persistentTensorBytes(1) + MetalCompute.persistentTensorBytes(2);
-    try compute.audioTryPrepare(plan, false);
-    try std.testing.expect(plan.prepared);
-    try std.testing.expectEqual(recipe.outputs_bytes, plan.arena_size);
-    try std.testing.expectEqual(@as(usize, 0), plan.input_workspace_bytes);
-    try std.testing.expect(plan.storage.outputs[0] != null and plan.workspaces[0] == null);
-    const old_output = plan.storage.outputs[0].?;
-    const old_arena = plan.arena.?;
-    const metadata = plan.metadata_bytes;
-    cache.budget.backend_limit_bytes = full_bound + output_bound;
-    const old_host = cache.host_bytes;
-    const old_backend = cache.backend_bytes;
-    plan.selection = .{ .eager_count = 5, .replay_count = 5 };
-    const selection = plan.selection;
-    // Refuse the complete wrapper reservation before SDK allocation.
-    // The existing output bank remains usable under the narrower allowance.
-    cache.budget.host_limit_bytes = old_host + metal_tensor_mod.device_buffer_ref_bytes;
-    compute.provider_impl.audio_schedule_clock = plan.retry_after;
-    {
-        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
-        defer cb.decoderRuntimeCancelFrame() catch {};
-        const runtime = compute.provider_impl.raw_decode_runtime;
-        const before = metal_runtime_mod.runtimeMemorySnapshot(runtime).frame_retained_bytes;
-        try compute.audioTryPrepare(plan, false);
-        try std.testing.expectEqual(before, metal_runtime_mod.runtimeMemorySnapshot(runtime).frame_retained_bytes);
-    }
-    try std.testing.expectEqual(old_host, cache.host_bytes);
-    try std.testing.expectEqual(old_backend, cache.backend_bytes);
-    try std.testing.expectEqual(old_output, plan.storage.outputs[0].?);
-    try std.testing.expect(plan.prepared and plan.input_workspace_bank == null and plan.workspaces[0] == null);
-    try std.testing.expect(std.meta.eql(selection, plan.selection));
-    try std.testing.expect(plan.retry_after > compute.provider_impl.audio_schedule_clock);
-    cache.budget.host_limit_bytes = 0;
-    compute.provider_impl.audio_schedule_clock = plan.retry_after;
-    try compute.audioTryPrepare(plan, false);
-    try std.testing.expect(plan.prepared);
-    try std.testing.expectEqual(recipe.outputs_bytes, plan.arena_size);
-    try std.testing.expectEqual(recipe.input_workspace_bytes, plan.input_workspace_bytes);
-    try std.testing.expectEqual(old_output, plan.storage.outputs[0].?);
-    try std.testing.expectEqual(old_arena, plan.arena.?);
-    try std.testing.expect(plan.input_workspace_bank != null and plan.workspaces[0] != null);
-    try std.testing.expect(std.meta.eql(selection, plan.selection));
-    compute.audioUnpreparePlan(plan);
-    try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
-    try std.testing.expectEqual(metadata, cache.host_bytes);
 }
 
 test "complete Metal training frame assigns GELU and LayerNorm gradients and their reduction scratch" {

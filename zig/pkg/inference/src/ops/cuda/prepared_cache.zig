@@ -133,7 +133,6 @@ pub const CapturedArena = struct {
 };
 
 pub const Request = union(enum) {
-    audio_learning: struct { key: u64, declared_cold: bool = false },
     derived_weight: DerivedWeight,
     captured_storage: CapturedStorage,
     captured_arena: CapturedArena,
@@ -320,7 +319,6 @@ pub const Funding = struct {
         amounts: memory.AdmissionAmounts = .{},
         temporary_host_bytes: usize = 0,
         optional_declined: bool = false,
-        audio_learning: ?*@import("audio_execution_plan.zig").Owner = null,
         upgrade_raw: bool = false,
         // Value-only identity, not a second lease owner. Filled under actual
         // cache exclusion; no cache/SDK/Model pointer crosses the cold window.
@@ -391,7 +389,6 @@ pub const Funding = struct {
                 entry.state = .ready;
             };
             errdefer self.releaseFundedOutside();
-            try self.prepareAudioLearningOutsideExecution();
             self.state = .funded;
             return;
         };
@@ -444,7 +441,6 @@ pub const Funding = struct {
             if (snapshot.controller != actual.controller) return error.ForeignAdmissionDomain;
             entry.upgrade = if (comptime @import("builtin").is_test) if (shell_allocator) |a| try retirement.PreparedCharge.prepareWithAllocatorForTest(a, 0) else try retirement.PreparedCharge.prepare(0) else try retirement.PreparedCharge.prepare(0);
         };
-        try self.prepareAudioLearningOutsideExecution();
         self.state = .funded;
     }
     /// Used by the optional-cache caller policy AFTER a combined reservation
@@ -490,22 +486,6 @@ pub const Funding = struct {
         }
         entry.upgrade_raw = false;
         entry.raw_snapshot = null;
-    }
-    fn prepareAudioLearningOutsideExecution(self: *Funding) !void {
-        for (self.entries) |*entry| if (entry.request == .audio_learning and entry.miss and entry.state == .ready) {
-            if (entry.audio_learning != null) return error.InvalidPreparedCacheState;
-            entry.audio_learning = try @import("audio_execution_plan.zig").Owner.create(self.allocator);
-        };
-    }
-    /// A decoder is mandatory. If the combined optional reservation declines,
-    /// the actual outside-lane owner may retry ONLY the exact mandatory set.
-    /// A second denial is the original public decoder pressure failure.
-    /// A ready state alone survives cold funding unwind. Only an enabled,
-    /// still-missing entry with its actual payload may upgrade legacy metadata.
-    pub fn audioLearningReady(self: *const Funding, entry: *const Entry) bool {
-        return !self.optional_disabled and !self.deny_cold_misses and
-            entry.request == .audio_learning and entry.miss and
-            entry.state == .ready and entry.audio_learning != null;
     }
     pub fn retainOnlyRequiredOutsideExecution(self: *Funding) !bool {
         if (self.state != .snapped) return error.InvalidPreparedCacheState;
@@ -632,9 +612,6 @@ pub const Funding = struct {
     }
     fn releaseFundedOutside(self: *Funding) void {
         for (self.entries) |*entry| {
-            const unused_learning = entry.audio_learning;
-            entry.audio_learning = null;
-            if (unused_learning) |owner| owner.destroyUnusedOutsideExecution();
             if (entry.lease) |*lease| lease.release();
             entry.lease = null;
             if (entry.audio_output_lease) |*lease| lease.release();
@@ -691,39 +668,6 @@ pub const Lease = struct {
     entry: ?*Funding.Entry = null,
     pub fn funded(self: Lease) bool {
         return self.owner != null;
-    }
-    /// The large exact Plan backing was allocated only after cold funding.
-    /// Cache publication retains no Funding/entry/model/creation-B pointer.
-    pub fn publishAudioLearning(self: *Lease) !*@import("audio_execution_plan.zig").Owner {
-        const entry = self.entry orelse return error.InvalidPreparedCacheState;
-        const owner = entry.audio_learning orelse return error.MissingPreparedAudioPlan;
-        try self.fundAudioLearning(owner);
-        entry.audio_learning = null;
-        return owner;
-    }
-
-    pub fn publishAudioDeclaration(self: *Lease, bindings: @import("audio_execution_plan.zig").Bindings, events: []const @import("audio_execution_plan.zig").Plan.Declaration, published_slot: u15) !*@import("audio_execution_plan.zig").Owner {
-        const entry = self.entry orelse return error.InvalidPreparedCacheState;
-        if (entry.request != .audio_learning or entry.request.audio_learning.key != bindings.key) return error.InvalidPreparedCacheState;
-        const backing = entry.audio_learning orelse return error.MissingPreparedAudioPlan;
-        try backing.declare(bindings, events, published_slot);
-        errdefer {
-            backing.plan = .{};
-            backing.executable = null;
-        }
-        return self.publishAudioLearning();
-    }
-
-    /// Adopt the existing plan in place. Its address remains stable and its
-    /// funding shell retires independently of the cache backing.
-    pub fn fundAudioLearning(self: *Lease, owner: *@import("audio_execution_plan.zig").Owner) !void {
-        const funding = self.owner orelse return error.UnpreparedCacheAdmission;
-        const entry = self.entry orelse return error.InvalidPreparedCacheState;
-        if (funding.state != .bound or entry.state != .taken or entry.request != .audio_learning or owner.managed or owner.retiring or owner.quota != .none) return error.InvalidPreparedCacheState;
-        const current = funding.boundary orelse return error.MissingCurrentCleanupEpoch;
-        if (try current.isSealed()) return error.RetirementEpochSealed;
-        owner.quota = self.publishQuota();
-        owner.managed = true;
     }
 
     /// Successful caches retain the SAME cold shell for their future actual
@@ -1434,200 +1378,6 @@ fn derivedWeightFundingOomCase(a: std.mem.Allocator) !void {
 test "CUDA derived weight cold reservation unwinds all metadata OOM and exact original tokens" {
     try derivedWeightFundingOomCase(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, derivedWeightFundingOomCase, .{});
-}
-
-fn audioLearningFundingOomCase(a: std.mem.Allocator) !void {
-    const actual = try domain.Domain.create();
-    defer actual.release();
-    const pin = actual.pin();
-    defer pin.release();
-    const bytes = @sizeOf(@import("audio_execution_plan.zig").Owner);
-    const work: Workload = .{ .requests = &.{.{ .audio_learning = .{ .key = 91 } }} };
-    const funding = try Funding.createWithAllocator(a, work);
-    defer funding.finishOutsideExecution();
-    funding.admission = .{ .controller = &actual.controller, .limits = .{ .host_limit_bytes = bytes }, .check_live_memory = false };
-    try funding.noteMiss(0, .{ .host_scratch_bytes = bytes }, 0);
-    funding.state = .snapped;
-    try funding.fundOutsideExecution(&pin);
-    try std.testing.expect(funding.entries[0].audio_learning != null);
-    try std.testing.expectEqualDeep(memory.AdmissionAmounts{ .host_scratch_bytes = bytes }, actual.controller.snapshot());
-}
-test "CUDA audio learned metadata allocates exact funded backing outside execution with all cold OOM cleanup" {
-    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, audioLearningFundingOomCase, .{});
-}
-
-test "CUDA audio learned metadata one below host class refuses before payload backing" {
-    const actual = try domain.Domain.create();
-    defer actual.release();
-    const pin = actual.pin();
-    defer pin.release();
-    const bytes = @sizeOf(@import("audio_execution_plan.zig").Owner);
-    const funding = try Funding.createWithAllocator(std.testing.allocator, .{ .requests = &.{.{ .audio_learning = .{ .key = 92 } }} });
-    defer funding.finishOutsideExecution();
-    funding.admission = .{ .controller = &actual.controller, .limits = .{ .host_limit_bytes = bytes - 1 }, .check_live_memory = false };
-    try funding.noteMiss(0, .{ .host_scratch_bytes = bytes }, 0);
-    funding.state = .snapped;
-    try std.testing.expectError(error.ResourceLimitExceeded, funding.fundOutsideExecution(&pin));
-    try std.testing.expect(funding.entries[0].audio_learning == null and funding.entries[0].lease == null);
-    try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, actual.controller.snapshot());
-    // An occupied domain is retryable and preserves the rejecting limit.
-    var peer = try actual.controller.tryAcquire(.gpu, .{}, .{ .host_scratch_bytes = 1 }, false);
-    defer peer.release();
-    funding.admission.?.limits.host_limit_bytes = bytes;
-    try std.testing.expectError(error.ResourceTemporarilyUnavailable, funding.fundOutsideExecution(&pin));
-    try std.testing.expectEqualDeep(@as(?memory.AdmissionPressure, .{ .domain_host = .gpu }), funding.admission_pressure);
-    try std.testing.expect(funding.entries[0].audio_learning == null and funding.entries[0].lease == null);
-    try std.testing.expectEqualDeep(memory.AdmissionAmounts{ .host_scratch_bytes = 1 }, actual.controller.snapshot());
-}
-
-test "CUDA audio learned metadata publication and LRU death retain exact old Domain quota until actual current B seals" {
-    try qualifyAudioMetadataRetirement(false);
-    try qualifyAudioMetadataRetirement(true);
-}
-
-fn qualifyAudioMetadataRetirement(comptime adopt_warm_plan: bool) !void {
-    var gate: std.atomic.Mutex = .unlocked;
-    const Probe = struct {
-        gate: *std.atomic.Mutex,
-        calls: std.atomic.Value(usize) = .init(0),
-        violation: std.atomic.Value(bool) = .init(false),
-        fn observe(self: *@This()) void {
-            _ = self.calls.fetchAdd(1, .monotonic);
-            if (self.gate.tryLock()) self.gate.unlock() else self.violation.store(true, .release);
-        }
-        fn reserve(raw: *anyopaque, _: memory.AdmissionAmounts) memory.AdmissionResourceError!usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.observe();
-            return 1;
-        }
-        fn retain(raw: *anyopaque, _: usize, _: memory.AdmissionAmounts) memory.AdmissionResourceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.observe();
-        }
-        fn release(raw: *anyopaque, _: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.observe();
-        }
-    };
-    var probe = Probe{ .gate = &gate };
-    const actual = try domain.Domain.create();
-    defer actual.release();
-    try actual.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
-    defer actual.controller.configureResourceBudget(null) catch @panic("audio metadata live external quota");
-    const pin = actual.pin();
-    defer pin.release();
-    const plan_mod = @import("audio_execution_plan.zig");
-    const bytes = @sizeOf(plan_mod.Owner);
-    const request: Request = .{ .audio_learning = .{ .key = 93, .declared_cold = !adopt_warm_plan } };
-    var funding: ?*Funding = try Funding.createWithAllocator(std.testing.allocator, .{ .requests = &.{request} });
-    defer if (funding) |value| {
-        if (value.state == .bound) value.unbind();
-        value.finishOutsideExecution();
-    };
-    funding.?.admission = .{ .controller = &actual.controller, .limits = .{ .host_limit_bytes = bytes }, .check_live_memory = false };
-    try funding.?.noteMiss(0, .{ .host_scratch_bytes = bytes }, 0);
-    funding.?.state = .snapped;
-    try funding.?.fundOutsideExecution(&pin);
-    var publication_reference = try sink.Ref.create();
-    defer publication_reference.release();
-    var publication_guard = try publication_reference.enter();
-    defer publication_guard.finish();
-    var publication_epoch = try publication_guard.retainEpoch();
-    defer publication_epoch.release();
-    var reference = try sink.Ref.create();
-    defer reference.release();
-    var guard = try reference.enter();
-    defer {
-        guard.finish();
-        _ = retirement.poll();
-    }
-    var epoch = try guard.retainEpoch();
-    defer epoch.release();
-    try funding.?.bind(&publication_epoch);
-    var token = try funding.?.take(request, .{ .host_scratch_bytes = bytes });
-    const owner = if (adopt_warm_plan) warm: {
-        const raw = try plan_mod.Owner.create(std.testing.allocator);
-        errdefer raw.destroyUnusedOutsideExecution();
-        raw.plan.allocate(256, 0x1000);
-        try std.testing.expect(raw.plan.finish(0x1000));
-        try token.fundAudioLearning(raw);
-        break :warm raw;
-    } else declared: {
-        const bindings: plan_mod.Bindings = .{ .key = 93, .input_bytes = 256, .output_bytes = 256 };
-        const events: []const plan_mod.Plan.Declaration = &.{.{ .allocate = 256 }};
-        var mismatched = bindings;
-        mismatched.key += 1;
-        try std.testing.expectError(error.InvalidPreparedCacheState, token.publishAudioDeclaration(mismatched, events, 0));
-        try std.testing.expectError(error.InvalidExecutionPlan, token.publishAudioDeclaration(bindings, events, 1));
-        const declared = try token.publishAudioDeclaration(bindings, events, 0);
-        try std.testing.expect(declared.executableFor(bindings) != null);
-        break :declared declared;
-    };
-    var cache: plan_mod.Cache = .{};
-    defer cache.clearWithCleanup(.{ .outside_execution = true }) catch unreachable;
-    cache.entries[0] = .{ .key = 93, .stamp = 1, .warmed = true, .owner = owner };
-    cache.clock = 1;
-    funding.?.unbind();
-    funding.?.finishOutsideExecution();
-    funding = null; // no phase/task pointer survives in the cache owner
-    publication_guard.finish();
-    try std.testing.expectError(error.RetirementEpochSealed, cache.clearWithCleanup(.{ .boundary = &publication_epoch }));
-    try std.testing.expect(cache.entries[0].owner == owner and owner.managed);
-    if (adopt_warm_plan) try std.testing.expectEqual(@as(usize, 256), (try owner.plan.layout(0)).bytes);
-    try std.testing.expectError(error.CacheRetirementCleanupAuthorityRequired, cache.clearWithCleanup(.{}));
-    const original = cache.entries[0].owner;
-    for (0..3) |_| try std.testing.expect((try cache.getWithCleanup(93, .{ .boundary = &epoch })).owner == original);
-    try std.testing.expect(gate.tryLock());
-    var gate_held = true;
-    defer if (gate_held) gate.unlock();
-    const callbacks_before = probe.calls.load(.acquire);
-    try cache.clearWithCleanup(.{ .boundary = &epoch });
-    _ = retirement.poll();
-    try std.testing.expectEqual(callbacks_before, probe.calls.load(.acquire));
-    try std.testing.expect(cache.clock == 0 and cache.entries[0].owner == null);
-    try std.testing.expectEqualDeep(memory.AdmissionAmounts{ .host_scratch_bytes = bytes }, actual.controller.snapshot());
-    gate.unlock();
-    gate_held = false;
-    guard.finish();
-    const deadline = platform.time.monotonicNs() + 2 * std.time.ns_per_s;
-    while (!std.meta.eql(actual.controller.snapshot(), memory.AdmissionAmounts{})) {
-        _ = retirement.poll();
-        if (platform.time.monotonicNs() >= deadline) return error.AudioPlanDidNotRetire;
-        std.Thread.yield() catch {};
-    }
-    try std.testing.expect(!probe.violation.load(.acquire));
-}
-
-test "CUDA audio optional learning unwind cannot upgrade legacy metadata after mandatory-only retry" {
-    const sequence: @import("video_cache_budget.zig").Sequence = .{ .width = 160, .height = 96, .coded_width = 160, .coded_height = 96, .surfaces = 4, .codec = 4, .display_left = 0, .display_top = 0, .matrix = 1, .full_range = 0 };
-    const funding = try Funding.createWithAllocator(std.testing.allocator, .{ .requests = &.{ .{ .audio_learning = .{ .key = 811 } }, .{ .decoder = sequence } } });
-    defer funding.finishOutsideExecution();
-    try funding.noteMiss(0, .{ .host_scratch_bytes = @sizeOf(@import("audio_execution_plan.zig").Owner) }, 0);
-    try funding.noteMiss(1, .{ .backend_scratch_bytes = try sequence.bytes() }, 0);
-    funding.state = .snapped;
-    try funding.fundOutsideExecution(null);
-    try std.testing.expect(funding.audioLearningReady(&funding.entries[0]));
-    // Reproduce the exact errdefer cleanup after a later external child
-    // partition refuses: payloads are consumed, but ready states remain.
-    funding.releaseFundedOutside();
-    funding.state = .snapped;
-    try std.testing.expect(funding.entries[0].state == .ready);
-    try std.testing.expect(!funding.audioLearningReady(&funding.entries[0]));
-    try std.testing.expect(try funding.retainOnlyRequiredOutsideExecution());
-    try funding.fundOutsideExecution(null);
-    try std.testing.expect(!funding.audioLearningReady(&funding.entries[0]));
-    try std.testing.expect(funding.entries[0].audio_learning == null and !funding.entries[0].miss);
-    var reference = try sink.Ref.create();
-    defer reference.release();
-    var guard = try reference.enter();
-    defer guard.finish();
-    var epoch = try guard.retainEpoch();
-    defer epoch.release();
-    try funding.bind(&epoch);
-    defer funding.unbind();
-    var token = try funding.take(funding.entries[1].request, funding.entries[1].amounts);
-    defer if (token.owner != null) token.releaseAfterSdkDeath();
-    try std.testing.expectError(error.UnpreparedCacheAdmission, funding.take(funding.entries[0].request, funding.entries[0].amounts));
 }
 
 test "CUDA warm raw upgrades preserve exact full-cap token without supplier and retire at actual later B" {

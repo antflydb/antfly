@@ -51584,17 +51584,6 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
     // Repeated singleton calls qualify warmed host schedules across wrappers.
     // This optional run reports completed full-embedding latency, including
     // backbone execution, and checks every vector against the pinned oracle.
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-        const reference = parsed.value.object.get("cases").?.array.items[1];
-        for (0..14) |iteration| {
-            const start = platform.time.monotonicNs();
-            const result = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
-            defer a.free(result.vector);
-            const elapsed = platform.time.monotonicNs() -| start;
-            for (reference.object.get("embedding").?.array.items, result.vector) |value, actual| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value.float)), actual, 1e-3);
-            std.debug.print("embeddinggemma2 audio_schedule iteration={d} completed_ns={d}\n", .{ iteration, elapsed });
-        }
-    }
     // Qualify the resident conformer cohort and pooled backbone against the
     // same pretrained audio oracle, including Metal's bounded frame pipeline.
     const audio_groups: [2]grouped.Group = @splat(.{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} });
@@ -51613,44 +51602,6 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
         for (vector, audio_expected) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, @as(f32, if (metal) 1e-3 else 1e-4));
         const similarity = try @import("antfly_decisions").scoring.cosine(vector, &audio_expected, 768);
         try std.testing.expect(similarity >= @as(f64, if (metal) 0.9999 else 0.99999));
-    }
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-        for (0..14) |iteration| {
-            const start = platform.time.monotonicNs();
-            const batch = try grouped.embedGroupCohort(a, loaded.session, loaded.getTokenizer(), &audio_groups, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null), &audio_errors);
-            defer {
-                freeDirectDenseVectors(a, batch.vectors);
-                a.free(batch.input_tokens);
-            }
-            for (batch.vectors, audio_errors) |vector, err| {
-                try std.testing.expectEqual(@as(?anyerror, null), err);
-                for (vector, audio_expected) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-            }
-            std.debug.print("embeddinggemma2 audio_cohort_schedule iteration={d} completed_ns={d}\n", .{ iteration, platform.time.monotonicNs() -| start });
-        }
-    }
-    if (metal and platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_AUDIO_PLAN")) {
-        // CPU validation must finish even when another request owns execution.
-        var gate: std.atomic.Mutex = .unlocked;
-        try std.testing.expect(gate.tryLock());
-        defer gate.unlock();
-        var invalid_errors: [1]?anyerror = @splat(null);
-        const invalid = try grouped.embedAudios(a, loaded.session, loaded.getTokenizer(), &.{.{ .pcm = .{ .samples = &.{}, .sample_rate = 0 } }}, .{}, &gate, .{ .deadline_ns = platform.time.monotonicNs() + 250 * std.time.ns_per_ms }, &invalid_errors);
-        defer {
-            freeDirectDenseVectors(a, invalid.vectors);
-            a.free(invalid.input_tokens);
-        }
-        try std.testing.expectEqual(@as(?anyerror, error.UnsupportedAudioFormat), invalid_errors[0]);
-        // Exercise two admitted waves, CPU preparation ahead of execution,
-        // and independent vectors through the public audio cohort path.
-        const clips: [6]@import("../pipelines/audio_preparation.zig").Clip = @splat(.{ .bytes = audio_bytes });
-        const waves = try grouped.embedAudios(a, loaded.session, loaded.getTokenizer(), &clips, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null), null);
-        defer {
-            freeDirectDenseVectors(a, waves.vectors);
-            a.free(waves.input_tokens);
-        }
-        for (waves.vectors) |vector| for (vector, audio_expected) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);
-        std.debug.print("embeddinggemma2 audio_wave_schedule clips=6 gate_validation=true parity=true\n", .{});
     }
     if (metal and (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_COMPACT_FFN") or platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_QUALIFY_STREAMED_ENCODER"))) {
         const architecture = @import("../architectures/embedding_gemma2.zig");

@@ -24,7 +24,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const metal_runtime = @import("metal_runtime.zig");
-const audio_schedule = @import("../execution/audio_schedule.zig");
 const kernel_jit = @import("../graph/kernel_jit.zig");
 const metal_tensor = @import("metal_tensor.zig");
 const weight_source_mod = @import("../models/weight_source.zig");
@@ -158,9 +157,6 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
     embedding_bindings: ?*@import("../ops/metal_embedding_bindings.zig").State = null,
     embedding_binding_retry: u64 = 0,
     embedding_binding_clock: u64 = 0,
-    audio_schedules: [audio_schedule.retained_plan_capacity]?*audio_schedule.Plan = @splat(null),
-    audio_schedule_clock: u64 = 0,
-    audio_schedule_history: audio_schedule.History = .{},
     embeddinggemma2_audio_pending_release: usize = 0,
     embeddinggemma2_audio_storage_bytes: usize = 0,
     embeddinggemma2_cache_admission: ?*tier_cache_mod.SharedCache = null,
@@ -480,31 +476,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         self.embedding_binding_retry = 0;
         return bytes;
     }
-    /// Caller holds the provider lease and residency lock.
-    pub fn dropAudioSchedule(self: *MetalNativeProvider, index: usize) usize {
-        const entry = &self.audio_schedules[index];
-        const plan = entry.* orelse return 0;
-        const charges = @import("../execution/prepared_tensor_storage.zig").Storage{
-            .host_bytes = plan.storage.host_bytes,
-            .backend_bytes = plan.storage.backend_bytes,
-        };
-        const arena_bytes = plan.arena_size;
-        const scratch_bytes = plan.input_workspace_bytes;
-        entry.* = null;
-        plan.deinit();
-        if (self.embeddinggemma2_cache_admission) |cache| {
-            plan.retireFundedArenasLocked(cache, arena_bytes, scratch_bytes);
-        } else std.debug.assert(plan.arena_charge == null and plan.input_workspace_charge == null);
-        std.heap.c_allocator.destroy(plan);
-        if (self.embeddinggemma2_cache_admission) |cache| charges.refundLocked(cache);
-        return charges.host_bytes + charges.backend_bytes;
-    }
 
-    fn clearAudioSchedules(self: *MetalNativeProvider) usize {
-        var bytes: usize = 0;
-        for (0..self.audio_schedules.len) |index| bytes += self.dropAudioSchedule(index);
-        return bytes;
-    }
     /// Caller owns the shared provider execution lease and residency lock.
     /// Optional immutable constants yield to admission by class. Retained
     /// execution workspaces keep their existing ownership. No allocation occurs.
@@ -521,7 +493,6 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         if (cache_class == .vision) reclaimed += self.clearImagePreparer();
         if (cache_class == .audio) {
             if (metal_runtime.antfly_metal_audio_storage_clear(self.raw_decode_runtime) != 0) return error.MetalWorkspaceBusy;
-            reclaimed += self.clearAudioSchedules();
             if (self.embeddinggemma2_audio_storage_bytes != 0) {
                 cache.noteRelease(.backend, self.embeddinggemma2_audio_storage_bytes);
                 reclaimed += self.embeddinggemma2_audio_storage_bytes;
@@ -808,7 +779,6 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         _ = self.clearRotary(null);
         _ = self.clearEmbeddingBindings();
         _ = self.clearImagePreparer();
-        _ = self.clearAudioSchedules();
         if (self.embeddinggemma2_audio_storage_bytes != 0) {
             _ = metal_runtime.antfly_metal_audio_storage_clear(self.raw_decode_runtime);
             if (self.embeddinggemma2_cache_admission) |cache| cache.noteRelease(.backend, self.embeddinggemma2_audio_storage_bytes);
