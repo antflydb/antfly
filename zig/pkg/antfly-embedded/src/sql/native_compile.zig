@@ -83,7 +83,9 @@ const Layout = extern struct {
 // Fold the revision, type identities and field layouts once per archive.
 fn fingerprint(layout: Layout) u64 {
     @setEvalBranchQuota(4000);
-    var id: u64 = 0xcbf29ce484222325;
+    // A Zig allocator vtable is callable only by the same backend.
+    // The C entry point must reject mismatches before invoking it.
+    var id: u64 = 0xcbf29ce484222325 ^ @as(u64, @backingInt(@import("builtin").zig_backend));
     inline for (@typeInfo(Layout).@"struct".field_names) |item| {
         inline for (@typeInfo(Contract).@"struct".field_names) |field| {
             id = (id ^ @field(@field(layout, item), field)) *% 0x100000001b3;

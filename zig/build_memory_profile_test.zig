@@ -171,6 +171,14 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try std.testing.expect(Remote.darwin_debug.reservation("antfly-inference-core", .debug) == null);
 }
 
+test "native SQL compiler keeps twenty percent over cold peaks in each stripped profile" {
+    try expectReservation(.darwin_debug, "antfly-sql-compiler", .debug, 1_142_439_936);
+    try expectReservation(.linux_debug, "antfly-sql-compiler", .debug, 1_239_732_224);
+    try expectReservation(.darwin_fast, "antfly-sql-compiler", .fast, 1_162_100_736);
+    try expectReservation(.linux_fast, "antfly-sql-compiler", .fast, 1_239_207_936);
+    try std.testing.expect(Remote.linux_fast.reservation("antfly-sql-compiler", .debug) == null);
+}
+
 test "operation coordinators have independent reservations in all stripped profiles" {
     for ([_]struct { profile: Remote, mode: std.lang.Optimize, restore: u64, backup: u64, query: u64 }{
         .{ .profile = .darwin_debug, .mode = .debug, .restore = 100, .backup = 102, .query = 100 },

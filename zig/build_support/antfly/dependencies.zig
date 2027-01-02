@@ -867,6 +867,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     // Separate modules and archives keep changes to any one operation
     // independent of the other two and of the protocol adapters.
+    const operation_tests = b.step("operation-tests", "Qualify linked coordinators, SQL and serverless ranking without server builds");
+    operation_tests.dependOn(&yacc_steps.run_parser_tests.step);
     const operation_archives = b.step("operation-archives", "Install the production operation archives and their four server consumers");
     inline for (.{ "restore", "backup", "query" }) |operation| {
         const name = if (comptime std.mem.eql(u8, operation, "query")) "antfly_query_coordinator" else "antfly_" ++ operation;
@@ -901,6 +903,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             .imports = &.{.{ .name = name, .module = contract }},
         }) });
         const check = b.step(operation ++ "-coordinator-test", "Check " ++ operation ++ " transitions and module ownership");
+        operation_tests.dependOn(check);
         check.dependOn(&@import("../embedded/embedded_boundary.zig").add(b, owner).step);
         check.dependOn(&b.addRunArtifact(tests).step);
     }

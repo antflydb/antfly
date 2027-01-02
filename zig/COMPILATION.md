@@ -103,6 +103,24 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
+### Native operation archives
+
+From `zig/`, request `runtime-unit-sql-compiler` for the independent frontend or
+`operation-archives` for the four server consumers and the backup, restore,
+query and SQL archives. Neither step links a server. For example, run
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build operation-archives \
+  -Dlocal-inference=false -Dstrip=true -Doptimize=debug -j1 \
+  -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all
+```
+
+The same two steps are available on the Linux profiling workflow. Use
+`operation-cache` for the rebuild and embedded link checks, and
+`operation-costs` for isolated cold and private edit timings.
+[Operation ownership and measurements](../docs/design/compilation/operation-boundaries.md#native-sql-compilation-and-ranked-reduction)
+describes the scope of each comparison and the runtime probes.
+
 ### Stripped remote Debug memory
 
 To reduce peak compiler memory on native Apple Silicon or baseline x86_64
@@ -538,6 +556,7 @@ measurement leaves the existing reservation in place.
 | Staged restore coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
 | Backup coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
 | Query coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
+| Native SQL compiler | 1.28 | 1.39 | 1.30 | 1.38 |
 | Storage adapter | 12.57 | 14.53 | 26.63 | 12.56 |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.79 | 11.18 | 21.70 | 9.95 |

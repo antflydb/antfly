@@ -5247,7 +5247,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{ "serverless.query.top_docs.", "serverless.query.indexed_reader.", "serverless.query.exact_scan." },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-serverless-ranking-test", "Run bounded serverless ranking, pagination and exact scan tests").dependOn(&addFilteredTestRunArtifact(b, ranking_tests).step);
+    const ranking_step = b.step("antfly-serverless-ranking-test", "Run bounded serverless ranking, pagination and exact scan tests");
+    ranking_step.dependOn(&addFilteredTestRunArtifact(b, ranking_tests).step);
+    b.top_level_steps.get("operation-tests").?.step.dependOn(ranking_step);
 
     const publication_protocol_tests = b.addTest(.{
         .root_module = document_facts_test_mod,

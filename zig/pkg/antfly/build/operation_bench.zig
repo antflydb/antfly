@@ -26,6 +26,7 @@ pub fn add(b: *std.Build, module: *std.Build.Module, name: []const u8, filter: [
     const tests = b.addTest(.{
         .name = name,
         .root_module = module,
+        .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(module.resolved_target.?.result),
         .filters = &.{filter},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -33,4 +34,5 @@ pub fn add(b: *std.Build, module: *std.Build.Module, name: []const u8, filter: [
     run.stdio = .inherit;
     run.has_side_effects = true;
     b.step(name, filter).dependOn(&run.step);
+    b.top_level_steps.get("operation-tests").?.step.dependOn(&run.step);
 }

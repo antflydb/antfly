@@ -64,6 +64,9 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 134 * MB },
         .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 124 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },
         .{ .name = "antfly-query-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 109 * MB, .linux_fast = 133 * MB },
+        // Cold, isolated frontend compiles. Rebuilding the grammar with
+        // cached dependencies takes considerably less memory.
+        .{ .name = "antfly-sql-compiler", .darwin_debug = 1_142_439_936, .linux_debug = 1_239_732_224, .darwin_fast = 1_162_100_736, .linux_fast = 1_239_207_936 },
         .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 11_249_745_920, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040, .linux_fast = 11_237_855_232 },
         // Opt-in staging. Backend peaks include the concurrent Clang child.
         .{ .name = "antfly-runtime-api_kernel-bc", .linux_debug = 6_038_634_496, .linux_debug_timed = 8_516_177_920, .darwin_debug = 6_318_620_672, .darwin_debug_timed = 10 * GB },

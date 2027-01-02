@@ -145,8 +145,13 @@ fn addSqlCompiler(b: *std.Build, options: AddRuntimeOptions) *std.Build.Step.Com
     b.step("runtime-unit-sql-compiler", "Compile the schema-independent SQL frontend").dependOn(&owner.step);
     const client = sqlCompileModule(b, options, .client);
     client.linkLibrary(owner);
-    const tests = b.addTest(.{ .root_module = client, .filters = &.{ "native SQL client", "sql.compiler." } });
+    const tests = b.addTest(.{
+        .root_module = client,
+        .use_llvm = owner.use_llvm,
+        .filters = &.{ "native SQL client", "sql.compiler." },
+    });
     const check = b.step("sql-compiler-owner-test", "Check the linked native SQL frontend");
+    b.top_level_steps.get("operation-tests").?.step.dependOn(check);
     check.dependOn(&b.addRunArtifact(tests).step);
     check.dependOn(&@import("../../../build_support/embedded/embedded_boundary.zig").add(b, mod.import_table.get("antfly_sql_grammar").?).step);
     const bench = sqlCompileModule(b, options, .bench);
