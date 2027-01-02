@@ -68,7 +68,7 @@ fn run(comptime make: anytype, comptime engine: cluster.Engine, value: u64, budg
 
 /// Each backend must first reproduce its own trace exactly, including
 /// backend identity. Then compare the entire application-visible record
-/// across backends, ignoring only that identity.
+/// across backends, including where each recorded its own protocol proof.
 fn paired(comptime make: anytype, value: u64, budget: u64) !vopr.trace.Trace {
     var left = try run(make, .raft, value, budget);
     errdefer left.deinit();
@@ -95,7 +95,7 @@ fn paired(comptime make: anytype, value: u64, budget: u64) !vopr.trace.Trace {
     try std.testing.expect(domain.kindFromArtifact(&malformed) == null);
     var comparable = right;
     comparable.config.backend_ids = left.config.backend_ids;
-    if (!try left.canonicalEqual(&comparable, allocator)) return error.BackendDivergence;
+    try domain.compareApplication(allocator, &left, &comparable);
     return left;
 }
 
@@ -167,6 +167,20 @@ test "paired cluster VOPR search compares the counterpart without editing the ca
             const after = try original.renderAlloc(allocator);
             defer allocator.free(after);
             try std.testing.expectEqualSlices(u8, initial, after);
+
+            // An engine-local mismatch is fatal even if every application
+            // event is identical and the recorded choices remain enabled.
+            var evidence_count: usize = 0;
+            for (original.events.items) |*event| {
+                if (!cluster.ProtocolEvidence.valid(event.*)) continue;
+                evidence_count += 1;
+                if (evidence_count > 1) continue;
+                event.payload_digest ^= 1;
+                defer event.payload_digest ^= 1;
+                @import("antfly_test_error_logs").expectErrorLogs(1);
+                try std.testing.expectError(error.ReplayArtifactDiverged, vopr.replay.exact(kind.scenario(), allocator, &original));
+            }
+            try std.testing.expectEqual(if (comptime std.mem.eql(u8, workload, "topology")) @as(usize, 1) else original.transitions.items.len, evidence_count);
 
             // A disagreement must be observable even when every recorded
             // transition is still enabled on the other engine.

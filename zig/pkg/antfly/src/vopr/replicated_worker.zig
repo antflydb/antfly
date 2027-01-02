@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 pub fn Scenario(comptime engine: cluster.Engine) type {
     return struct {
         pub const name: []const u8 = "replicated-worker";
-        pub const version: u32 = 1;
+        pub const version: u32 = 2;
         const stale = vopr.id.stable("property", name ++ ".stale_publication_rejected");
         const once = vopr.id.stable("property", name ++ ".one_effect_per_job");
         const complete = vopr.id.stable("property", name ++ ".current_owner_progress");
@@ -213,6 +213,8 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
         }
 
         pub fn execute(w: *World, transition: vopr.transition.Transition, events: *vopr.event.Sink, a: Allocator) !vopr.outcome.TransitionOutcome {
+            const evidence = try cluster.ProtocolEvidence.begin(a, events);
+            defer evidence.finish(&.{w.group});
             const action: Action = @fromBackingInt(@intCast(transition.parameter));
             switch (action) {
                 .pause => {

@@ -38,6 +38,40 @@ pub fn backendIds(comptime engine: Engine) [5]u64 {
     return ids;
 }
 
+/// The outer histories have identical choices and application events, but
+/// each engine must also reproduce its own internal work. Reserve an event
+/// before executing the transition so even a failed attempt binds the prefix.
+pub const ProtocolEvidence = struct {
+    pub const name = "replicated.protocol";
+    sink: *vopr.event.Sink,
+    slot: usize,
+
+    pub fn begin(a: Allocator, sink: *vopr.event.Sink) !ProtocolEvidence {
+        const slot = sink.events.items.len;
+        try sink.emitNamed(a, .domain, name, vopr.id.stable("protocol", "groups"));
+        return .{ .sink = sink, .slot = slot };
+    }
+
+    pub fn finish(self: ProtocolEvidence, groups: []const *const Group) void {
+        const digest = &self.sink.events.items[self.slot].payload_digest;
+        for (groups) |group| {
+            digest.* = vopr.id.derive("group", digest.*, group.id);
+            digest.* = vopr.id.derive("traffic", digest.*, group.protocol_digest);
+            digest.* = vopr.id.derive("scheduler", digest.*, group.scheduler_digest);
+            digest.* = vopr.id.derive("dropped", digest.*, group.dropped_calls);
+            digest.* = vopr.id.derive("delayed", digest.*, group.delayed_count);
+            digest.* = vopr.id.derive("blocked", digest.*, group.blocked_calls);
+        }
+    }
+
+    pub fn valid(event: vopr.trace.EventRecord) bool {
+        return std.mem.eql(u8, event.name, name) and
+            event.id == vopr.id.stable("event", name) and event.kind == .domain and
+            event.ordinal == 0 and event.actor_id == null and event.resource_id == null and
+            event.payload_digest != 0;
+    }
+};
+
 pub const Command = struct {
     request: u128,
     bytes: []const u8,
@@ -151,6 +185,9 @@ const Link = struct {
             if (std.mem.eql(u8, uri, request.uri)) break i;
         } else return error.UnknownVoter;
         if (dest == self.sender) return error.UnexpectedLoopback;
+        group.protocol_digest = vopr.id.derive("from", group.protocol_digest, self.sender);
+        group.protocol_digest = vopr.id.derive("to", group.protocol_digest, dest);
+        group.protocol_digest = vopr.id.derive("request", group.protocol_digest, vopr.id.digest(request.body));
         if (!group.online[self.sender] or !group.online[dest]) {
             group.blocked_calls += 1;
             return error.ConnectionRefused;
@@ -164,6 +201,8 @@ const Link = struct {
         var forwarded = request;
         forwarded.uri = routing.peer_route;
         var response = try group.engine.quepaxa[dest].router.?.executor().execute(a, forwarded);
+        group.protocol_digest = vopr.id.derive("status", group.protocol_digest, response.status);
+        group.protocol_digest = vopr.id.derive("response", group.protocol_digest, vopr.id.digest(response.body));
         if (response.status == 200) {
             if (group.drop_replies and self.sender == group.contact) {
                 // Drop only after the recorder has returned its response.
@@ -183,6 +222,8 @@ pub const Group = struct {
     id: u64,
     entropy: VoprIo,
     scheduling: vopr.choice.PrefixedCooperativeSeeded,
+    protocol_digest: u64 = vopr.id.stable("replication", "traffic"),
+    scheduler_digest: u64 = vopr.id.stable("replication", "scheduler"),
     engine: union(Engine) {
         raft: raft.testing.Cluster,
         quepaxa: [voters.len]Voter,
@@ -203,6 +244,7 @@ pub const Group = struct {
         // depend on how many packets other groups happened to deliver.
         const seed = @import("vopr").id.derive("replicated-group", campaign_seed, id);
         var entropy = try VoprIo.init(.{
+            .tasks = .{ .identity = .spawn_order },
             .required = .of(&.{ .deterministic_entropy, .task_scheduling, .synchronization, .sleep, .clock_read }),
             .seed = seed,
         });
@@ -263,8 +305,9 @@ pub const Group = struct {
         self.contact = next;
         if (self.engine == .raft) {
             const cluster = &self.engine.raft;
+            self.protocol_digest = vopr.id.derive("campaign", self.protocol_digest, voters[next]);
             try cluster.campaign(voters[next]);
-            try cluster.deliverAll();
+            try self.drainRaft();
             if (cluster.node(voters[next]).status().soft.role != .leader) return error.NoLeader;
         }
         try self.settle();
@@ -365,14 +408,14 @@ pub const Group = struct {
                     while (cluster.pendingMessages() != 0) {
                         const next = cluster.pendingMessageSlice()[0];
                         if (next.to == voters[self.contact] and next.msg_type == .append_entries_response and !next.reject) {
-                            try cluster.dropMessageAt(0);
+                            try self.routeRaft(0, true);
                             self.dropped_calls += 1;
-                        } else try cluster.deliverNext();
+                        } else try self.routeRaft(0, false);
                     }
                 }
                 if (delayed and cluster.pendingMessages() > 1) {
                     // Retain the first packet until a later packet arrives.
-                    try cluster.deliverAt(1);
+                    try self.routeRaft(1, false);
                     self.delayed_count += 1;
                 }
             },
@@ -402,10 +445,37 @@ pub const Group = struct {
         if (!try self.submit(request, bytes)) return error.MissingReceipt;
     }
 
+    fn routeRaft(self: *Group, index: usize, drop: bool) !void {
+        const cluster = &self.engine.raft;
+        const packet = cluster.pendingMessageSlice()[index];
+        self.scheduler_digest = vopr.id.derive("pending", self.scheduler_digest, cluster.pendingMessages());
+        self.scheduler_digest = vopr.id.derive(if (drop) "drop" else "deliver", self.scheduler_digest, index);
+        self.protocol_digest = vopr.id.derive("kind", self.protocol_digest, @backingInt(packet.msg_type));
+        inline for (.{ "from", "to", "term", "log_index", "log_term", "commit_index", "reject_hint" }) |field|
+            self.protocol_digest = vopr.id.derive(field, self.protocol_digest, @field(packet, field));
+        self.protocol_digest = vopr.id.derive("reject", self.protocol_digest, @intFromBool(packet.reject));
+        for (packet.entries) |entry| {
+            self.protocol_digest = vopr.id.derive("term", self.protocol_digest, entry.term);
+            self.protocol_digest = vopr.id.derive("index", self.protocol_digest, entry.index);
+            self.protocol_digest = vopr.id.derive("command", self.protocol_digest, vopr.id.digest(entry.data));
+        }
+        if (drop) return cluster.dropMessageAt(index);
+        try cluster.deliverAt(index);
+    }
+
+    fn drainRaft(self: *Group) !void {
+        const cluster = &self.engine.raft;
+        // Preserve the fixture's ordinary FIFO and Ready processing order.
+        while (true) {
+            while (cluster.pendingMessages() != 0) try self.routeRaft(0, false);
+            if (!try cluster.collectOneReady()) break;
+        }
+    }
+
     fn settle(self: *Group) !void {
         switch (self.engine) {
             .raft => |*cluster| {
-                try cluster.deliverAll();
+                try self.drainRaft();
                 for (voters, 0..) |id, i| {
                     const entries = cluster.queuedCommittedSlice(id);
                     const d = &self.delivered[i];
@@ -457,7 +527,9 @@ pub const Group = struct {
                 std.debug.panic("replicated VOPR peer teardown failed with {s}", .{@errorName(err)});
             _ = task.cancel(io) catch {};
         };
-        if (task.any_future) |future| try sim.driveUntilFinished(a, future, self.scheduling.source(), "replicated.peer", 8192);
+        var scheduling_proof = vopr.choice.Digesting{ .inner = self.scheduling.source(), .digest = self.scheduler_digest };
+        defer self.scheduler_digest = scheduling_proof.digest;
+        if (task.any_future) |future| try sim.driveUntilFinished(a, future, scheduling_proof.source(), "replicated.peer", 8192);
         const result = task.await(io);
         try sim.ensureNoCapabilityViolation();
         if (sim.resourceSnapshot().active_tasks != 0) return error.PeerTaskLeak;

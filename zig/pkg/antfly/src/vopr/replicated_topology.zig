@@ -33,6 +33,7 @@ const pivot = "doc:m";
 pub fn Scenario(comptime engine: cluster.Engine) type {
     return distributed.Scenario(struct {
         pub const name: []const u8 = "replicated-topology";
+        pub const version: u32 = 3;
         pub const Context = u64;
 
         pub fn bind(ptr: ?*anyopaque) !Context {
@@ -44,8 +45,8 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             return seed;
         }
 
-        pub fn run(a: Allocator, seed: Context, _: *vopr.event.Sink, schedule: distributed.Schedule) !void {
-            try runHistory(a, engine, seed, schedule);
+        pub fn run(a: Allocator, seed: Context, events: *vopr.event.Sink, schedule: distributed.Schedule) !void {
+            try runHistory(a, engine, seed, schedule, events);
         }
     });
 }
@@ -302,13 +303,17 @@ fn verify(catalog: *Catalog, source: *Shard, destination: *Shard, split: bool, p
     }
 }
 
-fn runHistory(a: Allocator, engine: cluster.Engine, seed: u64, schedule: distributed.Schedule) !void {
+fn runHistory(a: Allocator, engine: cluster.Engine, seed: u64, schedule: distributed.Schedule, events: *vopr.event.Sink) !void {
+    const evidence = try cluster.ProtocolEvidence.begin(a, events);
     var catalog = try Catalog.init(a, engine, seed);
     defer catalog.deinit();
+    defer evidence.finish(&.{catalog.group});
     var source = try Shard.init(a, engine, left, seed);
     defer source.deinit();
+    defer evidence.finish(&.{source.group});
     var destination = try Shard.init(a, engine, right, seed);
     defer destination.deinit();
+    defer evidence.finish(&.{destination.group});
 
     try catalog.submit(.create);
     source.group.delay_next = schedule.delayed_transport;

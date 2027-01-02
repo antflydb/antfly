@@ -255,12 +255,17 @@ pub const DistributedTransactionScenario = struct {
         const Base = DistributedTransactionScenario;
         return struct {
             pub const name: []const u8 = "replicated-transaction";
-            pub const version = Base.version;
+            pub const version: u32 = 3;
             pub const properties = Base.properties;
             pub const World = Base.World;
             pub const deinit = Base.deinit;
             pub const enumerate = Base.enumerate;
-            pub const execute = Base.execute;
+            pub fn execute(world: *Base.World, selected: vopr.transition.Transition, events: *vopr.event.Sink, a: Allocator) !vopr.outcome.TransitionOutcome {
+                const evidence = try replication.ProtocolEvidence.begin(a, events);
+                const nodes = &world.state.nodes;
+                defer evidence.finish(&.{ nodes[0].group.?, nodes[1].group.?, nodes[2].group.? });
+                return Base.execute(world, selected, events, a);
+            }
             pub const observe = Base.observe;
             pub const evaluate = Base.evaluate;
             pub const done = Base.done;
@@ -1157,14 +1162,37 @@ pub fn verifyCounterpart(allocator: Allocator, artifact: *const vopr.trace.Trace
         .records = reference.choices.items,
         .expected_transitions = reference.transitions.items,
     };
-    var compared = switch (counterpart) {
-        inline else => |kind| if (comptime kind.spec().engine != null)
-            try runWithChoices(kind.scenario(), allocator, &reference, choices.source(), null)
-        else
-            return error.InvalidReplicationCounterpart,
-    };
-    defer compared.deinit();
-    if (!try reference.canonicalEqual(&compared, allocator)) return error.BackendDivergence;
+    switch (counterpart) {
+        inline else => |kind| {
+            if (comptime kind.spec().engine == null) return error.InvalidReplicationCounterpart;
+            const Scenario = kind.scenario();
+            var compared = try runWithChoices(Scenario, allocator, &reference, choices.source(), null);
+            defer compared.deinit();
+            // Search can discover a schedule present only in the producer's
+            // corpus. Verify the other engine's *own* traffic in a fresh
+            // world too, before comparing the application observations.
+            var verified = try vopr.replay.exact(Scenario, allocator, &compared);
+            defer verified.deinit();
+            try compareApplication(allocator, &reference, &compared);
+        },
+    }
+}
+
+/// Call only after fixing the expected engine identity. The producing
+/// engine replays its own traffic and scheduler digest exactly. A different
+/// protocol must agree on where evidence was captured and on every other
+/// field, including every ordinary event, observation and failure.
+pub fn compareApplication(allocator: Allocator, reference: *const vopr.trace.Trace, other: *const vopr.trace.Trace) !void {
+    if (reference.events.items.len != other.events.items.len) return error.BackendDivergence;
+    var normalized = reference.*;
+    const events = try allocator.dupe(vopr.trace.EventRecord, reference.events.items);
+    defer allocator.free(events);
+    normalized.events = .fromOwnedSlice(events);
+    for (events, other.events.items) |*expected, actual| {
+        if (!replication.ProtocolEvidence.valid(expected.*) or !replication.ProtocolEvidence.valid(actual)) continue;
+        expected.payload_digest = actual.payload_digest;
+    }
+    if (!try normalized.canonicalEqual(other, allocator)) return error.BackendDivergence;
 }
 
 /// Every CLI operation uses the same registration for execution, exact

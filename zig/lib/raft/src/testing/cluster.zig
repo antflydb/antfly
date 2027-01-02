@@ -577,7 +577,9 @@ pub const Cluster = struct {
         if (rd.entries.len > 0) try self.stores[idx].append(rd.entries);
     }
 
-    fn collectOneReady(self: *Cluster) !bool {
+    /// Run one persistence/apply step for external deterministic schedulers.
+    /// Call after draining pending packets to preserve deliverAll's order.
+    pub fn collectOneReady(self: *Cluster) !bool {
         for (self.peer_ids) |node_id| {
             if (!self.isNodeActive(node_id)) continue;
             if (!self.node(node_id).hasReady()) continue;

@@ -24,7 +24,7 @@ const Allocator = std.mem.Allocator;
 pub fn Scenario(comptime engine: cluster.Engine) type {
     return struct {
         pub const name: []const u8 = "replicated-recovery";
-        pub const version: u32 = 2;
+        pub const version: u32 = 3;
         const safety = vopr.id.stable("property", name ++ ".acknowledged_prefix");
         const once = vopr.id.stable("property", name ++ ".execute_once");
         const repaired = vopr.id.stable("property", name ++ ".repaired");
@@ -106,6 +106,8 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             }
         }
         pub fn execute(w: *World, transition: vopr.transition.Transition, events: *vopr.event.Sink, a: Allocator) !vopr.outcome.TransitionOutcome {
+            const evidence = try cluster.ProtocolEvidence.begin(a, events);
+            defer evidence.finish(&.{w.group});
             const action: Action = @fromBackingInt(@intCast(transition.parameter));
             const group = w.group;
             switch (action) {
