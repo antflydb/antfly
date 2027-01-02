@@ -79,17 +79,21 @@ const Layout = extern struct {
     scalar: Contract = Contract.of(compiler.CompiledScalar),
     tenant: Contract = Contract.of(compiler.TenantPlacement),
     status: Contract = Contract.of(Status),
-
-    fn valid(layout: *const Layout) bool {
-        inline for (@typeInfo(Layout).@"struct".field_names) |field| {
-            if (!@field(layout, field).matches(@field(expected, field))) return false;
-        }
-        return true;
-    }
 };
-const expected: Layout = .{};
+// Fold the revision, type identities and field layouts once per archive.
+fn fingerprint(layout: Layout) u64 {
+    @setEvalBranchQuota(4000);
+    var id: u64 = 0xcbf29ce484222325;
+    inline for (@typeInfo(Layout).@"struct".field_names) |item| {
+        inline for (@typeInfo(Contract).@"struct".field_names) |field| {
+            id = (id ^ @field(@field(layout, item), field)) *% 0x100000001b3;
+        }
+    }
+    return id;
+}
+const expected = fingerprint(.{});
 const Request = extern struct {
-    layout: *const Layout,
+    layout: u64,
     kind: Kind,
     allocator: *const anyopaque,
     bytes: [*]const u8,
@@ -119,12 +123,12 @@ fn poll(raw: *const anyopaque) callconv(.c) Interrupt {
     return .active;
 }
 
-pub fn invoke(comptime T: type, allocator: std.mem.Allocator, sql: []const u8, limits: compiler.Limits, diagnostic: *compiler.Diagnostic, control: ?compiler.WorkControl) Error!T {
+pub inline fn invoke(comptime T: type, allocator: std.mem.Allocator, sql: []const u8, limits: compiler.Limits, diagnostic: *compiler.Diagnostic, control: ?compiler.WorkControl) Error!T {
     const run = @extern(*const fn (*const Request) callconv(.c) Status, .{ .name = symbol, .visibility = .hidden });
     diagnostic.* = .{};
     var output: T = undefined;
     const result = run(&.{
-        .layout = &expected,
+        .layout = expected,
         .kind = if (T == compiler.Compiled) .statement else if (T == compiler.CompiledScalar) .scalar else if (T == ?compiler.TenantPlacement) .tenant else @compileError("unknown SQL result"),
         .allocator = &allocator,
         .bytes = sql.ptr,
@@ -145,7 +149,7 @@ pub fn provide() void {
 }
 
 fn runOwned(req: *const Request) callconv(.c) Status {
-    if (!req.layout.valid()) return .incompatible;
+    if (req.layout != expected) return .incompatible;
     const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(req.allocator));
     const limits: *const compiler.Limits = @ptrCast(@alignCast(req.limits));
     const diagnostic: *compiler.Diagnostic = @ptrCast(@alignCast(req.diagnostic));
@@ -154,11 +158,11 @@ fn runOwned(req: *const Request) callconv(.c) Status {
     switch (req.kind) {
         .statement => {
             const out: *compiler.Compiled = @ptrCast(@alignCast(req.output));
-            out.* = compiler.compileDiagnosticControlled(allocator.*, sql, limits.*, diagnostic, control) catch |err| return .encode(err);
+            out.* = @call(.always_inline, compiler.compileDiagnosticControlled, .{ allocator.*, sql, limits.*, diagnostic, control }) catch |err| return .encode(err);
         },
         .scalar => {
             const out: *compiler.CompiledScalar = @ptrCast(@alignCast(req.output));
-            out.* = compiler.compileScalarControlled(allocator.*, sql, limits.*, control) catch |err| return .encode(err);
+            out.* = @call(.always_inline, compiler.compileScalarControlled, .{ allocator.*, sql, limits.*, control }) catch |err| return .encode(err);
         },
         .tenant => {
             const out: *?compiler.TenantPlacement = @ptrCast(@alignCast(req.output));
@@ -170,9 +174,9 @@ fn runOwned(req: *const Request) callconv(.c) Status {
 }
 
 test "native SQL client checks layout before touching the request payload" {
-    var stale = expected;
+    var stale: Layout = .{};
     stale.scalar_tags.layout_id ^= 1;
     var request: Request = undefined;
-    request.layout = &stale;
+    request.layout = fingerprint(stale);
     try std.testing.expectEqual(Status.incompatible, runOwned(&request));
 }

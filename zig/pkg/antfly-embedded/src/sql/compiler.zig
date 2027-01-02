@@ -23,7 +23,6 @@ const sql_parser = @import("sql_parser");
 const lexer = sql_parser.lexer;
 const native_compile = @import("native_compile.zig");
 pub const WorkControl = lexer.WorkControl;
-const token = sql_parser.token;
 pub const ast = @import("ast.zig");
 pub const Diagnostic = @import("diagnostics.zig").Diagnostic;
 
@@ -533,6 +532,20 @@ pub fn compileScalar(allocator: std.mem.Allocator, sql: []const u8, limits: Limi
     return compileScalarControlled(allocator, sql, limits, null);
 }
 
+/// Reserve a first block only on the native path, where growing an arena
+/// calls out through the client allocator. Releasing its latest allocation
+/// rewinds the arena cursor without discarding the block. Do this before
+/// creating any persistent syntax and never retain scratch or token storage.
+fn reserveSyntax(arena: *std.heap.ArenaAllocator, tokens: []const lexer.Token, scalar: bool) Error!void {
+    const root = @import("root");
+    if (comptime !@hasDecl(root, "reserve_sql_syntax") or !root.reserve_sql_syntax) return;
+    if (tokens.len < 3 or (!scalar and !tokens[0].isKeyword(.select))) return;
+    const bytes: usize = if (tokens.len > 12) 2048 else 768;
+    const allocator = arena.allocator();
+    const block = allocator.rawAlloc(bytes, .@"8", @returnAddress()) orelse return error.OutOfMemory;
+    allocator.rawFree(block[0..bytes], .@"8", @returnAddress());
+}
+
 pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, control: ?WorkControl) Error!CompiledScalar {
     if (comptime native_compile.enabled) {
         var diagnostic: Diagnostic = .{};
@@ -541,9 +554,10 @@ pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, li
     if (sql.len > limits.max_bytes) return error.SqlLimitExceeded;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
+    var inline_tokens: [32]lexer.Token = undefined;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const lexed = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, limits.max_tokens, control) catch |err| switch (err) {
+    const lexed = lexer.tokenizeScratch(&scratch, &inline_tokens, sql, limits.max_tokens, control) catch |err| switch (err) {
         error.Canceled, error.QueryCanceled => |e| return e,
         error.OutOfMemory => return error.OutOfMemory,
         error.SqlTokenLimitExceeded => return error.SqlLimitExceeded,
@@ -554,9 +568,10 @@ pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, li
         .diagnostic => |failure| return lexicalError(failure.kind),
     };
     var diagnostic: Diagnostic = .{};
-    var parser: Parser = .{ .alloc = arena.allocator(), .tokens = tokens.items, .source = sql, .limits = limits, .diagnostic = &diagnostic, .control = control };
+    try reserveSyntax(&arena, tokens, true);
+    var parser: Parser = .{ .alloc = arena.allocator(), .tokens = tokens, .source = sql, .limits = limits, .diagnostic = &diagnostic, .control = control };
     const expression = try parser.scalar(0, 0);
-    if (parser.pos != tokens.items.len) return error.InvalidSqlSyntax;
+    if (parser.pos != tokens.len) return error.InvalidSqlSyntax;
     try parser.checkScalarDepth(expression, 0);
     if (control) |c| try c.checkpoint(c.ptr);
     return .{ .arena = arena, .expression = expression, .parameter_count = parser.parameter_count };
@@ -578,9 +593,10 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
     const alloc = arena.allocator();
     // Token buffers and decoded lexer strings are preparation scratch. Cached
     // plans retain only semantic data, not comments/source text/token capacity.
+    var inline_tokens: [32]lexer.Token = undefined;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const result = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, limits.max_tokens, control) catch |err| switch (err) {
+    const result = lexer.tokenizeScratch(&scratch, &inline_tokens, sql, limits.max_tokens, control) catch |err| switch (err) {
         error.QueryCanceled, error.Canceled => |e| return e,
         error.OutOfMemory => return error.OutOfMemory,
         error.SqlTokenLimitExceeded => {
@@ -596,8 +612,9 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
             return lexicalError(failure.kind);
         },
     };
-    if (tokens.items.len > limits.max_tokens) return error.SqlLimitExceeded;
-    var parser: Parser = .{ .alloc = alloc, .tokens = tokens.items, .source = sql, .limits = limits, .diagnostic = diagnostic, .control = control };
+    if (tokens.len > limits.max_tokens) return error.SqlLimitExceeded;
+    try reserveSyntax(&arena, tokens, false);
+    var parser: Parser = .{ .alloc = alloc, .tokens = tokens, .source = sql, .limits = limits, .diagnostic = diagnostic, .control = control };
     const statement = parser.statement() catch |err| {
         // An unsupported table producer must not hide a definite grammar
         // error later in its arguments. Keep this bounded, allocation-free
@@ -611,7 +628,7 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
     };
     _ = parser.take(.semicolon);
     const tail_statement = if (statement == .explain) statement.explain.statement.* else statement;
-    if (parser.pos != tokens.items.len) {
+    if (parser.pos != tokens.len) {
         try parser.validateReservedNamedArguments();
         try parser.validateUnsupportedDdlGrammar();
         return parser.fail(switch (tail_statement) {
@@ -619,9 +636,9 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
             // mutation itself. Likewise UPDATE/DELETE do not accept ORDER/LIMIT.
             // Never execute a valid mutation prefix while discarding its suffix.
             .lock_table, .notification => error.InvalidSqlSyntax,
-            .update, .delete => if (tokens.items[parser.pos].isKeyword(.@"for") or
-                tokens.items[parser.pos].isKeyword(.order) or tokens.items[parser.pos].isKeyword(.limit) or
-                tokens.items[parser.pos].isKeyword(.offset) or tokens.items[parser.pos].isKeyword(.fetch))
+            .update, .delete => if (tokens[parser.pos].isKeyword(.@"for") or
+                tokens[parser.pos].isKeyword(.order) or tokens[parser.pos].isKeyword(.limit) or
+                tokens[parser.pos].isKeyword(.offset) or tokens[parser.pos].isKeyword(.fetch))
                 error.InvalidSqlSyntax
             else
                 error.UnsupportedSqlShape,

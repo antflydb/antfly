@@ -205,18 +205,39 @@ pub fn tokenizeBoundedDiagnosticControlledAlloc(alloc: std.mem.Allocator, sql: [
     var work: Work = .{ .control = control };
     try work.check();
     var diagnostic: LexDiagnostic = undefined;
-    const tokens = tokenizeImpl(alloc, sql, &diagnostic, max_tokens, &work) catch |err| switch (err) {
+    const tokens = tokenizeImpl(alloc, sql, &diagnostic, max_tokens, &work, &.{}) catch |err| switch (err) {
         error.UnsupportedSqlShape => return .{ .diagnostic = diagnostic },
         else => return err,
     };
     return .{ .tokens = tokens };
 }
 
-fn tokenizeImpl(alloc: std.mem.Allocator, sql: []const u8, diagnostic: *LexDiagnostic, max_tokens: usize, work: *Work) !std.ArrayListUnmanaged(Token) {
-    var tokens = std.ArrayListUnmanaged(Token).empty;
-    errdefer freeTokens(alloc, &tokens);
+pub const ScratchResult = union(enum) {
+    tokens: []const Token,
+    diagnostic: LexDiagnostic,
+};
+
+/// The caller owns both buffers. The returned slice is borrowed until the
+/// first of inline_tokens or arena goes out of scope. No freeTokens call.
+pub fn tokenizeScratch(arena: *std.heap.ArenaAllocator, inline_tokens: []Token, sql: []const u8, max_tokens: usize, control: ?WorkControl) !ScratchResult {
+    var work: Work = .{ .control = control };
+    try work.check();
+    var diagnostic: LexDiagnostic = undefined;
+    const tokens = tokenizeImpl(arena.allocator(), sql, &diagnostic, max_tokens, &work, inline_tokens) catch |err| switch (err) {
+        error.UnsupportedSqlShape => return .{ .diagnostic = diagnostic },
+        else => return err,
+    };
+    return .{ .tokens = tokens.items };
+}
+
+fn tokenizeImpl(alloc: std.mem.Allocator, sql: []const u8, diagnostic: *LexDiagnostic, max_tokens: usize, work: *Work, initial: []Token) !std.ArrayListUnmanaged(Token) {
     const estimated_capacity = @min(max_tokens, estimateTokenCapacity(sql));
-    if (estimated_capacity > 0) try tokens.ensureTotalCapacityPrecise(alloc, estimated_capacity);
+    var tokens = if (estimated_capacity <= initial.len)
+        std.ArrayList(Token).initBuffer(initial)
+    else
+        try std.ArrayList(Token).initCapacity(alloc, estimated_capacity);
+    // The arena reclaims decoded text and any overflow on the scratch path.
+    errdefer if (initial.len == 0) freeTokens(alloc, &tokens);
 
     var i: usize = 0;
     while (i < sql.len) {
@@ -257,7 +278,17 @@ fn tokenizeImpl(alloc: std.mem.Allocator, sql: []const u8, diagnostic: *LexDiagn
             continue;
         }
         if (tokens.items.len >= max_tokens) return error.SqlTokenLimitExceeded;
-        try ensureControlledCapacity(Token, alloc, &tokens, tokens.items.len + 1, work.control);
+        if (tokens.items.len == tokens.capacity) {
+            // Never ask the allocator to grow or free caller storage. A
+            // dense statement spills once, without restarting the lexer.
+            if (initial.len != 0 and tokens.items.ptr == initial.ptr) {
+                const replacement = try alloc.alloc(Token, std.ArrayList(Token).growCapacity(tokens.capacity + 1));
+                try copyControlled(Token, replacement[0..tokens.items.len], tokens.items, work.control);
+                const len = tokens.items.len;
+                tokens = .fromOwnedSlice(replacement);
+                tokens.items.len = len;
+            } else try ensureControlledCapacity(Token, alloc, &tokens, tokens.items.len + 1, work.control);
+        }
         const escape_string = (ch == 'e' or ch == 'E') and i + 1 < sql.len and sql[i + 1] == '\'';
         if (!escape_string and (std.ascii.isAlphabetic(ch) or ch == '_' or ch >= 0x80)) {
             const start = i;
@@ -1375,4 +1406,20 @@ test "controlled lexer interrupted owned slice copy retains original decoded buf
     try std.testing.expectEqual(@as(usize, 16384), decoded.buffer.capacity);
     try std.testing.expectEqualSlices(u8, &contents, decoded.buffer.items);
     try std.testing.expectEqual(@as(usize, 16384), no_resize.allocated_bytes - no_resize.freed_bytes);
+}
+
+test "scratch SQL tokens borrow small buffers and spill safely on dense input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [16]Token = undefined;
+    const small = try tokenizeScratch(&arena, &buf, "SELECT 1", 2, null);
+    try std.testing.expect(small.tokens.ptr == &buf);
+    try std.testing.expectEqual(0, arena.queryCapacity());
+    const dense = "1+2+3+4+5+6+7+8+9";
+    const large = try tokenizeScratch(&arena, &buf, dense, 17, null);
+    try std.testing.expect(large.tokens.ptr != &buf);
+    try std.testing.expectEqual(17, large.tokens.len);
+    try std.testing.expectEqualStrings("9", large.tokens[16].text);
+    try std.testing.expectError(error.SqlTokenLimitExceeded, tokenizeScratch(&arena, &buf, dense, 16, null));
+    try std.testing.expect((try tokenizeScratch(&arena, &buf, "'incomplete", 2, null)) == .diagnostic);
 }

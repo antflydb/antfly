@@ -13,6 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// The native compiler allocates through a caller-owned vtable. Amortize
+// that boundary for common expression trees and SELECT statements.
+pub const reserve_sql_syntax = true;
+
 comptime {
     @import("sql/native_compile.zig").provide();
 }

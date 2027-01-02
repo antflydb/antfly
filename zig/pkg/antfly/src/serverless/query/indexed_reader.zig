@@ -1585,6 +1585,15 @@ fn fuseOwnedHits(
     }
 }
 
+pub const FusionTest = if (@import("builtin").is_test) struct {
+    pub const copy = copyRankedPage;
+    pub const consume = fuseOwnedHits;
+    pub const finish = ownedScoredDocsFromFloatMap;
+    pub const release = freeScoredDocs;
+    pub const deinit = freeScoreMap;
+    pub const k = reciprocal_rank_k;
+} else void;
+
 fn freeScoreMap(alloc: Allocator, merged: *std.StringArrayHashMapUnmanaged(f32)) void {
     for (merged.keys()) |key| alloc.free(key);
     merged.deinit(alloc);

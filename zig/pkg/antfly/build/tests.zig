@@ -5234,6 +5234,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_document_facts_tests = addFilteredTestRunArtifact(b, document_facts_tests);
     b.step("antfly-document-facts-test", "Run focused immutable document facts and scheduling tests").dependOn(&run_document_facts_tests.step);
 
+    const fusion_bench = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/serverless_fusion_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, fusion_bench, true);
+    @import("operation_bench.zig").add(b, fusion_bench, "serverless-fusion-bench", "paired serverless fusion");
     const ranking_tests = b.addTest(.{
         .name = "serverless-ranking-tests",
         .root_module = document_facts_test_mod,

@@ -203,6 +203,7 @@ jobs:
         run: |
           python3 tools/run_bounded_zig_build.py -- build \
             backup-coordinator-test query-coordinator-test restore-coordinator-test antfly-serverless-ranking-test \
+            sql-compiler-owner-test lib-sql-parser-test sql-compiler-bench serverless-fusion-bench \
             -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=debug -Dstrip=true \
             -Dlocal-inference=false -Dmetal=false -Dcuda=false -Dsystem-blas=false -j1 --summary all
       - name: Compare stripped operation units with the selected baseline
