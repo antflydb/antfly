@@ -3486,9 +3486,12 @@ pub const CudaCompute = struct {
     /// head-major tiles. Set by a model runtime whose outputs were validated
     /// with it.
     token_major_relative_attention: bool = false,
-    /// A 1x1, stride-one, unpadded, ungrouped `conv2d` over NCHW is a
-    /// channel-major F32 GEMM (`pointwiseConv2dVendor`) instead of the direct
-    /// convolution. Set by a model runtime whose outputs were validated with it.
+    /// The conformer convolution routes: a 1x1, stride-one, unpadded,
+    /// ungrouped `conv2d` over NCHW is a channel-major F32 GEMM
+    /// (`pointwiseConv2dVendor`) instead of the direct convolution, and
+    /// `convReluDepthwise2d` / `gatedDepthwiseSilu` run their fused programs
+    /// (the last two are bit-identical to their unfused chains). Set by a
+    /// model runtime whose outputs were validated with them.
     pointwise_conv_vendor: bool = false,
     gliner: gliner_family.State = .{},
     decider: decider_family.State = .{},
