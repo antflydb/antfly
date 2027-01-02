@@ -35,6 +35,33 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Current stripped Debug package
+
+Both Macs verified CLI `f30633e83de7`, library `21c98396da1d` and the
+four-stage log `71d23b6d49b0`. The library is byte-identical to the one
+used for the embedded binding checks below. The source manifest
+`871af623c25d` covers 7,581 native inputs from [`fa03f1a699`](https://github.com/antflydb/antfly/commit/fa03f1a699).
+The separately pinned [runner revision](https://github.com/antflydb/antfly/commit/1f2834afa1)
+supplies 669 fixture files (`3771cc5e019f`) and eight v0.3.12 proof
+inputs. Builds used one Zig job with stripping enabled and local
+inference disabled.
+
+The [component verifier](../../scripts/recovery/encryption_release.py)
+accepted all 403 required results, including retained reads on Raft,
+QuePaxa and hot standby. The log recorded 10,356 passes including
+repeats, no failures and no leaks across 171 groups. Seven optional
+OCR cases and five opt-in Lite throughput benchmarks skipped.
+
+Each consensus backend activated 4,096 ranges using 64 pages and three
+issuers. Each checkpointed at index 66 and reopened at 75. These are
+metadata state-machine measurements. The live paging drill uses 65
+ranges. There is no conversion between replication modes.
+
+| Backend | PREPARE bytes | Largest framed page | ACTIVATE bytes | Partial checkpoint bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,531 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,579 |
+
 ### Capacity admission in encrypted embedded stores
 
 [The release contract](../../scripts/recovery/encryption_qualification.py)
