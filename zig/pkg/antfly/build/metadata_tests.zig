@@ -438,7 +438,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // as the focused statement activation and handoff regressions.
         .root_module = options.public_document_vopr_tests.root_module,
         .max_rss = production_vopr_compile_max_rss,
-        .filters = &.{"metadata VOPR distributed data survives split partition node restart and modeled storage crash"},
+        .filters = &.{"metadata VOPR distributed data "},
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,

@@ -1531,9 +1531,9 @@ const DistributedDataVoprContext = struct {
 };
 
 const PublicDataDriver = struct {
-    // The hosted data plane now installs and verifies a statement timeline
-    // before routing the first batch. Earlier traces mirrored local writes.
-    pub const version = 3;
+    // Bind the inner HTTP scheduler to the public trace. A matching split
+    // and merge result alone cannot establish deterministic replay.
+    pub const version = 4;
     pub const Context = *DistributedDataVoprContext;
 
     pub fn bind(ptr: ?*anyopaque) !Context {
@@ -1543,11 +1543,22 @@ const PublicDataDriver = struct {
     }
 
     pub fn run(alloc: std.mem.Allocator, context: Context, events: *vopr.event.Sink, schedule: distributed_data.Schedule) !void {
-        try context.campaign.execute(&.{
+        var scheduler_digest: u64 = 0;
+        const outcome = context.campaign.execute(&.{
             .seed = context.config.seed,
             .table_id = context.config.table_id,
             .schedule = schedule,
+            .scheduler_digest = &scheduler_digest,
         }, events, alloc);
+        // Also bind interrupted executions checked by recordChoices.
+        try events.emit(alloc, .{
+            .id = vopr.id.stable("event", "distributed_data.scheduler"),
+            .name = "distributed_data.scheduler",
+            .kind = .domain,
+            .payload_digest = scheduler_digest,
+        });
+        try outcome;
+        if (scheduler_digest == 0) return error.PublicSchedulerEvidenceMissing;
     }
 
     pub fn hosted(request: *const DistributedDataCampaign.Request, _: *vopr.event.Sink, _: std.mem.Allocator) !void {
@@ -1556,12 +1567,13 @@ const PublicDataDriver = struct {
 };
 
 /// Both the linked CLI and the direct regression use this same server
-/// fixture. Only the schedule crosses the CLI's storage compilation boundary.
+/// fixture. Only scalar inputs and evidence cross the storage boundary.
 pub const DistributedDataCampaign = struct {
     pub const Request = extern struct {
         seed: u64,
         table_id: u64,
         schedule: distributed_data.Schedule,
+        scheduler_digest: *u64,
     };
 
     execute: *const fn (*const Request, *vopr.event.Sink, std.mem.Allocator) anyerror!void,
@@ -1598,7 +1610,7 @@ pub const DistributedDataCampaign = struct {
                     .expect_profile = true,
                 },
             },
-        } }, request.seed);
+        } }, request.seed, request.scheduler_digest);
     }
 
     pub fn runWithChoices(
@@ -1619,7 +1631,7 @@ pub const DistributedDataCampaign = struct {
             .resource_budget = 3,
             .backend_ids = &backend_ids,
             .scenario_parameters = &parameters,
-            .source_revision = "distributed-data-vopr-v3",
+            .source_revision = "distributed-data-vopr-v4",
             .target = "native",
             .optimize = "test",
             .scenario_context = &context,
@@ -1724,8 +1736,15 @@ const ResolvedGroupForKeyProgressContext = struct {
 fn resolvedGroupForKeyProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *ResolvedGroupForKeyProgressContext = @ptrCast(@alignCast(ptr));
-    ctx.resolved_group_id = try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog, ctx.table_name, ctx.key);
-    return ctx.resolved_group_id == ctx.expected_group_id;
+    // The isolated pre-merge leader can still return a positive route to
+    // the retired donor. Check publication at a quorum, as we do for a
+    // split, then exercise public reads while that partition is still live.
+    const alloc = std.testing.allocator;
+    var published = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, ctx.catalog, ctx.table_name, null)) orelse return false;
+    defer published.deinit(alloc);
+    const route = published.resolveRouteForKey(ctx.key) orelse return false;
+    ctx.resolved_group_id = route.group_id;
+    return route.group_id == ctx.expected_group_id;
 }
 
 fn waitForResolvedGroupForKey(
@@ -1742,7 +1761,10 @@ fn waitForResolvedGroupForKey(
         .key = key,
         .expected_group_id = expected_group_id,
     };
-    try std.testing.expect(try cluster.runUntil(route_rounds, &ctx, resolvedGroupForKeyProgressPredicate));
+    if (!try cluster.runUntil(route_rounds, &ctx, resolvedGroupForKeyProgressPredicate)) {
+        std.debug.print("VOPR route expected group={d}, last published group={?d}\n", .{ expected_group_id, ctx.resolved_group_id });
+        return error.PublicScenarioRouteUnavailable;
+    }
     return ctx.resolved_group_id orelse return error.TestExpectedEqual;
 }
 
@@ -3250,6 +3272,13 @@ const StatementOwner = struct {
         return version;
     }
 
+    // The fixture activates the complete decoder roster before connecting
+    // its data servers. requireDecoder reads that durable activation and
+    // verifies the owner and roster on each request.
+    pub fn ensureCatalogDecoderActivation(self: *StatementOwner, request: StatementRequest, version: u16) !void {
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(request, version);
+    }
+
     pub fn validateTableTopologyProtocolReadinessWithContext(self: *StatementOwner, request: StatementRequest, version: u16) !void {
         _ = try self.ensureTableTopologyProtocolReadyWithContext(request, version);
     }
@@ -3281,7 +3310,10 @@ const StatementOwner = struct {
     // proposeInTerm already waits for the exact proposed index to commit and
     // apply. Recheck the owner before the workflow verifies the command hash.
     pub fn proposeTransitionCommandWithReceipt(self: *StatementOwner, command: metadata_storage.TransitionCommand) anyerror!void {
-        if (command != .apply_system_catalog) return error.UnsupportedOperation;
+        switch (command) {
+            .apply_system_catalog, .apply_sql_relation_boot => {},
+            else => return error.UnsupportedOperation,
+        }
         return self.submitStatement(self.term, command, self.catalog_request orelse return error.UnsupportedOperation);
     }
 
@@ -6798,9 +6830,13 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
-    fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+    fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         try context.ensureActive();
+        const ops = @import("../system_catalog/operations.zig");
+        const reads = @import("../system_catalog/replicated_reads.zig");
+        const input = try unbound.requireCommandFence(context.sql_command_fence);
         if (input == .mutate) {
+            try input.authorizeDelegation(context);
             const mutation = input.mutate.mutation;
             if (mutation.kind != .table or (mutation.action != .create and mutation.action != .drop) or
                 mutation.sql_owner != null or mutation.sql_temporary_owner != null or mutation.native_service != null)
@@ -6808,272 +6844,62 @@ pub const MetadataAdminVoprSource = struct {
             var owner = try statementOwner(ptr, context);
             defer owner.close();
             owner.catalog_request = context;
-            return @import("../system_catalog/operations.zig").mutate(&owner, alloc, context, input.mutate);
+            return ops.mutate(&owner, alloc, context, input.mutate);
         }
-        // Gateway index lists and detail reads include catalog annotations
-        // even when no descriptions have been installed.
-        if (input == .sql_index_annotations)
-            try @import("../system_catalog/replicated_reads.zig").authorize(context, input);
+        // These are the maintenance calls made by an idle data server
+        // as well as by a populated one. Use the service handlers with a
+        // term-bound owner and the same decoder and admission checks.
+        switch (input) {
+            .sql_prepared_read,
+            .sql_prepared_outcome,
+            .sql_relation_boot_read,
+            .sql_relation_lifetime_page,
+            .sql_relation_boot_submit,
+            .policy_publication_work,
+            .fk_initial_retirement_signed_page,
+            .store_root_enrollment_status,
+            .store_root_pq_pins,
+            => {
+                try input.authorizeDelegation(context);
+                var owner = try statementOwner(ptr, context);
+                defer owner.close();
+                owner.catalog_request = context;
+                const roots = @import("catalog_store_root.zig");
+                return switch (input) {
+                    .sql_prepared_read, .sql_prepared_outcome => ops.callSqlPrepared(&owner, alloc, context, input),
+                    .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => ops.callSqlRelationLifecycle(&owner, alloc, context, input),
+                    .policy_publication_work => |after| ops.policyPublicationWorkJson(&owner, alloc, context, after),
+                    .fk_initial_retirement_signed_page => |page| roots.storeRootPage(&owner, alloc, context, page),
+                    .store_root_enrollment_status => |identity| roots.storeRootEnrollmentStatus(&owner, alloc, context, identity),
+                    .store_root_pq_pins => |identities| roots.storeRootPqPins(&owner, alloc, context, identities),
+                    else => unreachable,
+                };
+            },
+            .setting_mutate, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.Forbidden,
+            .snapshot, .setting_snapshot, .shuffle_join_lease_read, .policy_definition_read, .policy_snapshot, .published_table_listing, .resolver_catalog_read => try input.authorizeDelegation(context),
+            // All other supported reads have one authorization and projection
+            // contract. Private transitions cannot fall through as reads.
+            else => try reads.authorize(context, input),
+        }
         const target = try readAuthority(ptr, context);
         const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
-            .sql_index_annotations => |request| try store.getSqlIndexAnnotations(alloc, group_id, request),
             .shuffle_join_lease_read => |job| blk: {
                 if (job == 0) return error.InvalidRequest;
                 break :blk try std.json.Stringify.valueAlloc(alloc, try store.getShuffleJoinLease(group_id, job), .{});
             },
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
-            // Public lookups use this stamp for the row-policy proof.
-            .policy_publication_status => |table_id| blk: {
-                if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
-                break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
-            },
-            .setting_mutate, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.Forbidden,
-            // VOPR's public catalog façade does not own the private
-            // publication/coordination protocols. Keep these explicit so a
-            // newly added Call remains visible to exhaustive compilation.
-            .managed_table_file,
-            .advance_managed_table,
-            .reserve_managed_cohort_files,
-            .managed_file_offer_assignment,
-            .assemble_managed_replica_cohort,
-            .managed_cohort_attestation_scope,
-            .native_primary_preparation_cut,
-            .native_primary_writer_cut,
-            .native_primary_writer_resume_cut,
-            .native_primary_reclaim_cut,
-            .native_primary_canceled_restore_reclaim_cut,
-            .prepare_native_primary_mounts,
-            .publish_native_primary_routes,
-            .advance_native_canceled_restore_range,
-            .confirm_native_canceled_restore_drained_voter,
-            .confirm_native_restore_range,
-            .publish_native_restore_table,
-            .observe_native_restore_publication,
-            .native_primary_point_route,
-            .native_primary_backup_route,
-            .native_primary_backup_plan,
-            .native_primary_restore_route,
-            .native_primary_drop_target,
-            .begin_native_primary_retirement,
-            .native_primary_retirement_route,
-            .native_primary_canceled_restore_range,
-            .native_primary_canceled_restore_mount,
-            .native_primary_drain_scope,
-            .verify_native_primary_retirement_support,
-            .fence_native_primary_range,
-            .advance_native_primary_retirement,
-            .drain_native_primary_table,
-            .release_native_primary_name,
-            .drop_native_primary_table,
-            .prepare_native_primary_create,
-            .managed_file_provision_ticket,
-            .managed_file_work_page,
-            .managed_table_readiness,
-            .managed_table_enrollment_status,
-            .managed_table_point_route,
-            .managed_table_range_plan,
-            .seal_managed_table,
-            .publish_managed_table,
-            .advance_managed_table_grants,
-            .reserve_managed_table,
-            .admit_managed_replica_cohort,
-            .managed_raft_bootstrap_ticket,
-            .resolver_authority_mutate,
-            .transaction_session_read,
-            .transaction_session_compare,
-            .restore_coordinator_read,
-            .restore_coordinator_progress,
-            .restore_coordinator_receipt,
-            .restore_coordinator_apply,
-            .restore_coordinator_ack,
-            .restore_worker_apply,
-            .backup_cohort_read,
-            .backup_cohort_first,
-            .backup_cohort_write,
-            .lake_source_owner_read,
-            .lake_index_lifecycle_read,
-            .sql_population_lineage,
-            .sql_snapshot_cohort,
-            .scope_retirement_prepare,
-            .store_report_basis,
-            .quepaxa_replica_admission,
-            .native_raft_return_cutover,
-            .reserve_quepaxa_successor,
-            .quepaxa_successor_plan,
-            .record_quepaxa_successor_readiness,
-            .quepaxa_successor_ready_cut,
-            .quepaxa_replacement_candidate,
-            .activate_quepaxa_successor,
-            .sql_relation_boot_read,
-            .sql_relation_lifetime_page,
-            .sql_relation_boot_submit,
-            .scope_retirement_work,
-            .scope_retirement_manifest,
-            .scope_retirement_submit,
-            .scope_retirement_observation,
-            .table_retirement_prepare,
-            .table_retirement_submit,
-            .table_retirement_receipt,
-            .table_retirement_queue,
-            .table_retirement_effects,
-            .table_retirement_owner_work,
-            .relational_index_status,
-            .relational_index_prepare,
-            .relational_index_begin,
-            .relational_index_admission_status,
-            .relational_index_publish_decide,
-            .relational_index_publish_status,
-            .relational_index_cancel,
-            .relational_index_cancel_status,
-            .sql_catalog_prepare,
-            .sql_catalog_mutate,
-            .sql_catalog_outcome,
-            .sql_native_index_prepare,
-            .sql_native_index_mutate,
-            .sql_native_index_outcome,
-            .relation_description_mutate,
-            .native_memory_create,
-            .native_memory_drop,
-            .schema_validation_discover,
-            .schema_validation_work,
-            .schema_validation_prepare,
-            .schema_validation_status,
-            .sql_view_mutate,
-            .sql_lock_read,
-            .sql_lock_mutate,
-            .sql_lock_outcome,
-            .sql_prepared_read,
-            .sql_prepared_mutate,
-            .sql_prepared_outcome,
-            .sql_restore_progress,
-            .sql_restore_reserve,
-            .sql_collation_snapshot,
-            .sql_publication_capture_work,
-            .sql_publication_advance,
-            .sql_publication_slot_control,
-            .sql_publication_collection_ack,
-            .sql_authorization_read,
-            .sql_authorization_mutate,
-            .sql_authorization_outcome,
-            .sql_type_mutate,
-            .sql_type_snapshot,
-            .sql_type_bindings,
-            .sql_type_outcome,
-            .sql_cast_mutate,
-            .sql_cast_snapshot,
-            .sql_cast_outcome,
-            .sql_extension_snapshot,
-            .sql_extension_mutate,
-            .sql_extension_outcome,
-            .sql_routine_mutate,
-            .sql_graph_preparation_read,
-            .sql_graph_preparation_admit,
-            .sql_graph_preparation_outcome,
-            .sql_trigger_snapshot,
-            .sql_routine_snapshot,
-            .sql_routine_outcome,
-            .sql_sequence_admission_head,
-            .sql_sequence_snapshot,
-            .sql_column_sequence_handoffs,
-            .sql_sequence_mutate,
-            .sql_sequence_outcome,
-            .sql_sequence_counter_mutate,
-            .sql_sequence_prepare,
-            .sql_sequence_counter_outcome,
-            .lake_index_lifecycle_work,
-            .lake_index_lifecycle_mutate,
-            .relation_replace,
-            .relation_schema_mutate,
-            .policy_install_snapshot,
-            .policy_publication_work,
-            .policy_publication_begin,
-            .policy_definition_mutate,
-            .policy_publication_mutate,
-            .fk_generation_publication_begin,
-            .fk_generation_publication_mutate,
-            .sql_completion_ready,
-            .sql_completion_reference,
-            .sql_completion_reference_mutate,
-            .fk_publication_completion,
-            .fk_generation_publication_status,
-            .fk_generation_publication_work,
-            .fk_generation_publication_decision,
-            .fk_generation_publication_source_decision,
-            .relational_index_owner_decision,
-            .schema_validation_owner_read,
-            .schema_validation_receipt_read,
-            .schema_validation_submit,
-            .relational_index_owner_ack,
-            .relational_index_owner_ack_status,
-            .relational_index_source_accept,
-            .relational_index_source_complete,
-            .relational_index_source_accept_status,
-            .fk_initial_create_prepare,
-            .query_population_prepare,
-            .query_population_job,
-            .constraint_name_prepare,
-            .constraint_name_check,
-            .fk_initial_child_decision,
-            .fk_initial_create_begin,
-            .fk_initial_create_mutate,
-            .fk_initial_create_status,
-            .fk_generation_table_locked,
-            .fk_initial_create_work,
-            .fk_initial_retirement_page,
-            .store_root_enroll,
-            .store_root_enrollment_status,
-            .store_root_pq_pins,
-            .managed_checkpoint_authority,
-            .start_managed_checkpoint_policy,
-            .activate_managed_checkpoint_policy,
-            .change_managed_checkpoint,
-            .fk_initial_retirement_signed_page,
-            .fk_initial_retirement_ack,
-            .fk_initial_parent_decision,
-            => return error.UnsupportedOperation,
-            .write_validation_revision => try std.json.Stringify.valueAlloc(alloc, metadata_api.MetadataHead{
-                .metadata_group_id = group_id,
-                .metadata_incarnation = try target.metadataIncarnation(),
-                .metadata_epoch = try store.writeValidationRevision(group_id),
-            }, .{}),
-            .write_validation => |name| try store.tableWriteValidation(alloc, group_id, name),
-            .table_record_read => |name| blk: {
-                const table = try store.tableByName(alloc, group_id, name);
-                defer if (table) |value| metadata_table_manager.freeTable(alloc, value);
-                break :blk try std.json.Stringify.valueAlloc(alloc, table, .{});
-            },
-            .query_definition => |name| blk: {
-                const definition = try store.queryTableDefinition(alloc, group_id, name);
-                defer if (definition) |value| value.deinit(alloc);
-                break :blk try std.json.Stringify.valueAlloc(alloc, definition, .{});
-            },
-            .resolve => |name| blk: {
-                const value = try store.resolveSystemCatalogIdentity(alloc, group_id, name);
-                defer if (value) |record| record.deinit(alloc);
-                break :blk try std.json.Stringify.valueAlloc(alloc, value, .{});
-            },
-            .resolve_many => |request| blk: {
-                const value = try store.resolveSystemCatalogIdentities(alloc, group_id, request);
-                defer value.deinit(alloc);
-                break :blk try std.json.Stringify.valueAlloc(alloc, value, .{});
-            },
             .snapshot => blk: {
                 var value = try store.systemCatalogSnapshot(alloc, group_id);
                 defer value.deinit();
                 break :blk try std.json.Stringify.valueAlloc(alloc, value.value, .{});
             },
-            .export_snapshot => try store.exportSystemCatalog(alloc, group_id),
-            .graph_authority => |request| try std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, group_id, request), .{}),
-            .read => |request| try store.systemCatalogRead(alloc, group_id, request),
-            .list_tables => |request| try store.listSystemCatalogTables(alloc, group_id, request),
             .published_table_listing => |request| try store.listPublishedSystemCatalogTables(alloc, group_id, request),
-            .table_status => |request| try store.listSystemCatalogTables(alloc, group_id, request.listing()),
             .resolver_catalog_read => |request| try store.resolverCatalogRead(alloc, group_id, request),
-            .mutate => unreachable,
+            else => return reads.project(store, alloc, group_id, if (input == .write_validation_revision) try target.metadataIncarnation() else null, context, input),
         };
         errdefer alloc.free(result);
         try context.ensureActive();
@@ -13642,21 +13468,77 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
     });
 }
 
+test "metadata VOPR distributed data binds interrupted executions to the inner schedule" {
+    const Driver = struct {
+        threadlocal var attempts: usize = 0;
+
+        fn run(request: *const DistributedDataCampaign.Request, _: *vopr.event.Sink, _: std.mem.Allocator) !void {
+            attempts += 1;
+            if (request.seed == 1) return;
+            request.scheduler_digest.* = if (request.seed == 2) 17 else attempts;
+            return error.InterruptedPublication;
+        }
+    };
+    const campaign: DistributedDataCampaign = .{ .execute = Driver.run };
+    for ([_]anyerror{
+        error.PublicSchedulerEvidenceMissing,
+        error.InterruptedPublication,
+        error.ReplayFailureDiverged,
+    }, 1..) |expected, case| {
+        Driver.attempts = 0;
+        try std.testing.expectError(expected, campaign.record(std.testing.allocator, .{ .seed = case }));
+        try std.testing.expectEqual(@as(usize, 2), Driver.attempts);
+    }
+}
+
+test "metadata VOPR distributed data keeps deadlines and profiling on the modeled clocks" {
+    var sim = try vopr.vopr_io.VoprIo.init(.{ .monotonic_ns = 8, .realtime_ns = 30, .thread_cpu_ns = 4 });
+    defer sim.deinit();
+    try std.testing.expect(platform_time.simulatedIo() == null);
+    {
+        const scope = platform_time.Simulation.enter(sim.io());
+        defer scope.leave();
+        try std.testing.expectEqual(@as(u64, 8), platform_time.monotonicNs());
+        try std.testing.expectEqual(@as(u64, 8), platform_time.authorityNs());
+        try std.testing.expectEqual(@as(?u64, 4), platform_time.threadCpuNs());
+        try sim.advance(5);
+        try sim.jumpRealtime(-7);
+        sim.setCpuTime(12, 6);
+        try std.testing.expectEqual(@as(u64, 13), platform_time.monotonicNs());
+        try std.testing.expectEqual(@as(u64, 28), platform_time.realtimeNs());
+        try std.testing.expectEqual(@as(u64, 28), platform_clock.Clock.real().nowRealtimeNs());
+        try std.testing.expectEqual(@as(?u64, 6), platform_time.threadCpuNs());
+        try sim.ensureNoCapabilityViolation();
+    }
+    try std.testing.expect(platform_time.simulatedIo() == null);
+}
+
 test "metadata VOPR distributed data survives split partition node restart and modeled storage crash" {
     const campaign: DistributedDataCampaign = .{ .execute = PublicDataDriver.hosted };
-    var recorded = try campaign.record(std.testing.allocator, .{
-        .seed = 0xd157_71b0_7ed0_0001,
-        .table_id = 4553,
-    });
-    defer recorded.deinit();
-    try std.testing.expectEqual(@as(u64, 4), recorded.summary.?.transitions);
-    try std.testing.expectEqual(@as(usize, 0), recorded.failures.items.len);
-    // Replacing the storage or consensus binding must fail before a server starts.
-    var mislabeled = recorded;
-    mislabeled.config.backend_ids = &vopr.vopr_io.artifactBackendIds();
-    try std.testing.expectError(error.IncompatibleDistributedDataVoprTrace, DistributedDataVoprCampaignConfig.fromTrace(&mislabeled));
-    var replayed = try campaign.replay(std.testing.allocator, &recorded);
-    replayed.deinit();
+    // Seed 2709476105 lost the unpublished destination by consulting
+    // a second catalog view during linearizable placement admission.
+    for ([_]DistributedDataVoprCampaignConfig{
+        .{ .seed = 0xd157_71b0_7ed0_0001, .table_id = 4553 },
+        .{ .seed = 2709476105, .table_id = 86105 },
+        // A positive eventual route still named the retired donor during
+        // merge isolation. The quorum had already published its successor.
+        .{ .seed = 2709476119, .table_id = 86119 },
+    }) |config| {
+        var recorded = try campaign.record(std.testing.allocator, config);
+        defer recorded.deinit();
+        try std.testing.expectEqual(@as(u64, 4), recorded.summary.?.transitions);
+        try std.testing.expectEqual(@as(usize, 0), recorded.failures.items.len);
+        const scheduler_digest = for (recorded.events.items) |event| {
+            if (std.mem.eql(u8, event.name, "distributed_data.scheduler")) break event.payload_digest;
+        } else return error.PublicSchedulerEvidenceMissing;
+        try std.testing.expect(scheduler_digest != 0);
+        // Replacing the storage or consensus binding must fail before a server starts.
+        var mislabeled = recorded;
+        mislabeled.config.backend_ids = &vopr.vopr_io.artifactBackendIds();
+        try std.testing.expectError(error.IncompatibleDistributedDataVoprTrace, DistributedDataVoprCampaignConfig.fromTrace(&mislabeled));
+        var replayed = try campaign.replay(std.testing.allocator, &recorded);
+        replayed.deinit();
+    }
 
     // Search history 1 at base seed 0xa17f5500 exposed the missing healing
     // suffix after merge-leader isolation. Force both partition boundaries.
@@ -15301,29 +15183,34 @@ const PublicDocumentScenario = struct {
     };
 
     fn run(scenario: Scenario, seed: u64) !void {
-        return runCase(.{ .callback = scenario }, seed);
+        return runCase(.{ .callback = scenario }, seed, null);
     }
 
-    fn runCase(scenario: Case, seed: u64) !void {
+    fn runCase(scenario: Case, seed: u64, scheduler_digest: ?*u64) !void {
         var allocator = LeanVoprAllocator.init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
         // The scenario allocator is separate from std.testing.allocator.
         // Preserve the original failure, and also fail successful runs
         // when RPC buffers or statement readers outlive fixture teardown.
-        const result = runWithAllocator(scenario, seed, allocator.allocator());
+        const result = runWithAllocator(scenario, seed, allocator.allocator(), scheduler_digest);
         const leaks = allocator.deinit();
         try result;
         try std.testing.expectEqual(@as(usize, 0), leaks);
     }
 
-    fn runWithAllocator(scenario: Case, seed: u64, alloc: std.mem.Allocator) !void {
+    fn runWithAllocator(scenario: Case, seed: u64, alloc: std.mem.Allocator, scheduler_digest: ?*u64) !void {
         var sim = try vopr.vopr_io.VoprIo.init(.{
             .seed = seed,
-            .tasks = .{ .stack_size = 32 * 1024 * 1024 },
+            // Positive epochs keep zero available as an absent timestamp.
+            .monotonic_ns = if (scheduler_digest != null) 10 * std.time.ns_per_s else 0,
+            .realtime_ns = if (scheduler_digest != null) 1_700_000_000 * std.time.ns_per_s else 0,
+            .tasks = .{ .stack_size = 32 * 1024 * 1024, .identity = .spawn_order },
             .network = .{ .max_sockets = 96, .stream_capacity = 256 * 1024 },
             .files = .{ .capacity_bytes = 64 * 1024 * 1024 },
             .instrumentation = .{ .enabled = false, .map_digest = seed },
         });
         defer sim.deinit();
+        const clocks = if (scheduler_digest != null) platform_time.Simulation.enter(sim.io()) else null;
+        defer if (clocks) |scope| scope.leave();
         {
             const fixture = try Fixture.create(alloc, &sim);
             defer fixture.deinit();
@@ -15338,7 +15225,13 @@ const PublicDocumentScenario = struct {
                 if (task.any_future != null) task.cancel(sim.io()) catch {};
             }
             var choices = vopr.choice.PrefixedCooperativeSeeded.init(&.{}, seed);
-            if (task.any_future) |future| try sim.driveUntilFinished(alloc, future, choices.source(), "metadata.public-document.scheduler", 1_000_000);
+            var history = vopr.choice.Digesting{ .inner = choices.source() };
+            defer if (scheduler_digest) |out| {
+                out.* = history.digest;
+            };
+            const source = if (scheduler_digest != null) history.source() else choices.source();
+            if (task.any_future) |future| try sim.driveUntilFinished(alloc, future, source, "metadata.public-document.scheduler", 1_000_000);
+            try source.finish();
             try task.await(sim.io());
         }
         if (sim.firstCapabilityViolation()) |failure|

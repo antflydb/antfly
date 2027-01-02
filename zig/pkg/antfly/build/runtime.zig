@@ -88,6 +88,47 @@ pub fn linkStorageRuntime(module: *std.Build.Module, artifacts: RuntimeArtifacts
     }
 }
 
+/// Model time in both owners that exchange absolute deadlines with the
+/// hosted scenario. Never link a simulation callback into product archives.
+fn voprStorageOwner(b: *std.Build, original: *std.Build.Step.Compile, linked: bool) *std.Build.Step.Compile {
+    const sources = @import("../../../build_support/embedded/source_owner.zig");
+    const staged = original.root_module.import_table.get("antfly_archive_source");
+    const source = staged orelse original.root_module;
+    const options = b.addOptions();
+    options.addOption(bool, "linked_storage", linked);
+    options.addOption(bool, "vopr_scheduler_clock", true);
+    // Fork the whole path back to the owner, including any indirect
+    // back-references from provider modules to its local source catalog.
+    var graph: @import("../../../build_support/module_rewrite.zig").Rewriter = .{
+        .b = b,
+        .replacements = &.{.{
+            .source = source.import_table.get("capi_build_options").?,
+            .target = options.createModule(),
+        }},
+        .on_copy = sources.forkContext,
+    };
+    const module = graph.rewrite(source);
+    const owner = shared_library.addProviderArchive(b, module, original.name, original.step.max_rss);
+    owner.link_function_sections = original.link_function_sections;
+    owner.link_data_sections = original.link_data_sections;
+    if (staged != null) {
+        _ = shared_library.stageArchive(b, owner, b.fmt("{s}-vopr-bitcode", .{original.name}), shared_library.linux_storage_bitcode_rss);
+    }
+    return owner;
+}
+
+pub fn linkVoprStorageRuntime(b: *std.Build, modules: []const *std.Build.Module, artifacts: RuntimeArtifacts, storage: ?*std.Build.Step.Compile, local_inference: bool) void {
+    var simulated = artifacts;
+    const kernel = @backingInt(RuntimeLibraryUnit.storage_kernel);
+    simulated[kernel] = voprStorageOwner(b, artifacts[kernel].?, true);
+    const engine = if (storage) |owner| voprStorageOwner(b, owner, false) else null;
+    if (engine) |physical| @import("../../../build_support/embedded/source_owner.zig").registerVoprStorageProvider(physical);
+    for (modules) |module| {
+        linkStorageRuntime(module, simulated, local_inference);
+        if (engine) |physical| module.linkLibrary(physical);
+    }
+}
+
 pub const AddRuntimeResult = struct {
     runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
     antfly_main_tests: *std.Build.Step.Compile,

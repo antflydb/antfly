@@ -35,6 +35,7 @@ pub const linked_owner_fixture = @import("api/linked_owner_test_fixture.zig");
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
 comptime {
+    @import("antfly_platform").time.Simulation.provide();
     if (@hasDecl(@import("root"), "exportHostedData"))
         @import("root").exportHostedData(@import("metadata/vopr_harness.zig").DistributedDataCampaign);
 }

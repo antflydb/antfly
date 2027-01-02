@@ -1177,6 +1177,8 @@ pub fn create(b: *std.Build) ?Artifacts {
         tests.root_module.addObject(consumer_test_metadata.object);
         antfly_runtime_build.linkStorageRuntime(tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     }
+    for (owner_tests.vopr_storage_modules) |module| module.addObject(consumer_test_metadata.object);
+    antfly_runtime_build.linkVoprStorageRuntime(b, &owner_tests.vopr_storage_modules, runtime_library_artifacts, embedded.native_storage, production_antfly_imports.local_inference);
     const standalone_initial_fk_tests = owner_tests.standalone_initial_fk_tests;
     standalone_initial_fk_tests.root_module.addObject(consumer_test_metadata.object);
     antfly_runtime_build.linkStorageRuntime(standalone_initial_fk_tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
