@@ -10,9 +10,10 @@ pre-merge package was built. The earlier admin merge of #2300 at
 ## Current review guide
 
 The [local release audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
-requires one CLI, its component log, the enrollment driver and all twelve
-packaged drills. The two new drills cover voter rejoin and managed SQL
-grant withdrawal. The checks below can diagnose a failure independently.
+requires one CLI, its component log, the enrollment driver and all fourteen
+packaged drills. The final two drills run local database recovery and
+physical volume replacement. Each starts fresh processes. The checks
+below can diagnose a failure independently.
 Passing subsets on different binaries cannot qualify a release.
 
 | Review area | What to check |
@@ -21,7 +22,8 @@ Passing subsets on different binaries cannot qualify a release.
 | [Migration](../../zig/ENCRYPTION.md#verify-a-cold-migration) | Keep the original backend through restart. Use v0.3.12 for released-writer runs. Verify the old Lite executable and the selected export separately. |
 | [Replication](../../zig/ENCRYPTION.md#local-encrypted-replica-recovery) | Require original acknowledgements and fencing for standby. Distinguish a cold voter restart from a detached and remounted volume. |
 | [Access and retention](../../zig/ENCRYPTION.md#local-recovery-and-authorization-checks) | Check that the original grant still covers empty, successful and rejected responses. Keep a key available until all readers and retained artifacts have released it. |
-| [Local Kubernetes](../../zig/ENCRYPTION.md#local-kubernetes-recovery-drills) | Check all four kind reports against one installed binary, cluster UID and node roster. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
+| [Local storage recovery](../../zig/ENCRYPTION.md#local-storage-recovery-drills) | Check Lite and rolling catalog and data recovery on loopback. Require six fresh encrypted mounts and independent evidence for physical replacement. |
+| Deployment | Reserve kind for Colony operator reconciliation, PVCs, scheduling and failure handling. Hosted GCP recovery and deployed TLS need separate evidence. AWS stays offline. |
 
 The [pre-merge package](#direct-visibility-and-retained-postings-after-2356)
 passed [all 367 required engine checks](#final-component-results-before-2361)
@@ -35,13 +37,13 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
-### Current stripped Debug package
+### First stripped Debug package after the capacity changes
 
 Both Macs verified CLI `f30633e83de7`, library `21c98396da1d` and the
 four-stage log `71d23b6d49b0`. The library is byte-identical to the one
 used for the embedded binding checks below. The source manifest
 `871af623c25d` covers 7,581 native inputs from [`fa03f1a699`](https://github.com/antflydb/antfly/commit/fa03f1a699).
-The separately pinned [runner revision](https://github.com/antflydb/antfly/commit/1f2834afa1)
+The earlier [runner revision](https://github.com/antflydb/antfly/commit/1f2834afa1)
 supplies 669 fixture files (`3771cc5e019f`) and eight v0.3.12 proof
 inputs. Builds used one Zig job with stripping enabled and local
 inference disabled.
@@ -61,6 +63,70 @@ ranges. There is no conversion between replication modes.
 | --- | ---: | ---: | ---: | ---: |
 | Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,531 |
 | QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,579 |
+
+### Local checks on the current package
+
+The macOS runs used the CLI and library above. The Linux arm64 runs
+used CLI `72aae98f2902` and library `d1117a9cf499` on native arm64
+hardware in Docker Desktop. The [live writer tests](../../py/packages/embedded/tests/test_directory_writer_upgrade.py)
+cover the encrypted graph upgrade and parent reader fencing when a
+named document or relational table changes first.
+
+| Workload | Result | Receipt or log SHA-256 prefix |
+| --- | --- | --- |
+| v0.3.12 live directory writer | All three cases passed on macOS arm64 and GNU Linux arm64. | `d956e403e259`, `49c24ec23e1c` |
+| Frozen v0.3.12 stores | All 28 macOS cases passed, including export during interrupted key rotation. | `cc77a723294c` |
+| Encrypted APFS archives | 14 export checks and six volume recovery checks passed. | `f6978ed7849c` |
+| Derived access | All 30 passed on encrypted APFS, including 12 revocation receipts covering tool calls, search, graphs and generated results. | `93892ecd9599` |
+| Better Auth | Native Linux arm64 passed four remote cases and all 109 upstream cases with their original deadlines. | `a5f420f69621` |
+| Kubernetes helpers | All 609 passed with the CLI and library supplied, including the two packaged control checks. | `8d5298b35769` |
+
+### Local recovery without Kubernetes
+
+The [local cluster adapter](../../scripts/recovery/local_cluster.py)
+runs the same database workloads on ordinary local storage or the
+[encrypted disk fixture](../../zig/e2e/antfly/encrypted_volumes.py).
+The release audit checks a separate fleet on fresh disks. Only the
+physical replacement scenario needs mounts. Operator reconciliation,
+pod scheduling and PVC rebinding belong in Colony.
+
+The revised runner at [`9238872a6a`](https://github.com/antflydb/antfly/commit/9238872a6af2895584174b1fa1a58b69c4f9d92a)
+pins 671 files (`eebe4f9ba252`), including eight public proof fixtures
+from v0.3.12. Both Macs reproduced this inventory. The packaged release
+now requires 151 cases in 14 ordered drills. A 12-drill report from an
+earlier runner cannot satisfy this contract.
+
+The two new scopes passed on macOS CLI `f30633e83de7`. The release
+validators replayed the saved JSON and reconciled 294 distinct
+identities, including voter roots, enrollments and rotation checkpoints.
+
+| Scope | Result | Report SHA-256 prefix |
+| --- | --- | --- |
+| `local-storage-recovery` | Three cases in 185.30 s on an ordinary filesystem. The catalog accepted an eighth write and the cold data fleet reached 24 rows across three shards. | `36648ea3e07f` |
+| `local-volume-replacement` | One case in 344.47 s on encrypted APFS. Replaced all six voter volumes, authenticated six catalog and 42 data envelopes, checked six local accounts and reached 27 rows after three new writes. | `d3f1fa8e4d92` |
+
+These runs used the revised stopped-journal and envelope inventory
+checks. The executable predates the [read-only snapshot handoff](https://github.com/antflydb/antfly/commit/ed1cef5cf467b87e4b192afdf94f41194cd1a5eb).
+A separate rolling enrollment failed on a fresh QuePaxa successor
+during snapshot installation. On APFS, unmapping a shared read-only
+region through a writable descriptor changed ctime and invalidated
+the verified generation. The new handoff reopens and compares both
+descriptors before mapping, then keeps the reader pinned through
+replay. The Raft publication path uses the same check.
+
+The v0.3.12 rolling Raft run with the earlier driver passed 28 of 32
+cases. Four post-roll batches returned unknown outcomes. One managed
+checkpoint test also observed a missing row with an unknown write
+outcome. The revised fixtures check read readiness before admission,
+track visibility through transfer and recovery, and never resubmit an
+uncertain batch. These cases and the snapshot change require a fresh
+package run before release.
+
+The last direct-pod run on Linux arm64 restored the six voter volumes
+and checked all 48 envelopes (`b1c3ce300cf7`). The disposable cluster
+was removed. The historical kind results below refer to the
+[archived fixtures](https://github.com/antflydb/antfly/tree/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts).
+They did not exercise the Colony operator or production infrastructure.
 
 ### Capacity admission in encrypted embedded stores
 
@@ -619,7 +685,9 @@ A separate emulated x86_64 Linux run of the upstream adapter suite
 passed 94 of 109 cases, log `fb615a939d3f`. Six exceeded the upstream
 30-second limit. Nine reported that authentication storage was
 unavailable. The native Mac run passed these cases with their original
-deadlines. This does not establish the cause of the Linux failures.
+deadlines. The [native arm64 Linux package](#local-checks-on-the-current-package)
+also passed the entire suite. The emulated x86-64 failures remain
+unexplained.
 
 The same Linux build produced eight runtime and storage archives,
 manifest `65bb3ec8409f`. Both GNU readelf (`39f3885d4584`) and LLVM
@@ -3249,8 +3317,9 @@ and checks retained directory entries on filesystems with coarse clocks.
 A stripped Debug CLI (`28b4c54f604b`) passed all four remote Better Auth
 cases locally on macOS arm64. The Linux CI process exited with SIGABRT.
 The [worker stack comparison](#linux-sql-session-workers) below reproduced
-an abort under emulation. A native rerun is still needed. Local encryption
-tests exclude speech inference. Check CI for current results.
+an abort under emulation. The [native Linux arm64 run](#local-checks-on-the-current-package)
+passed all four remote tests. Native x86-64 still needs a rerun.
+Local encryption tests exclude speech inference. Check CI for current results.
 The Linux media cache and Apple Silicon lake matrix jobs were skipped.
 The [million-chunk test](../../zig/e2e/antfly/test_artifacts.py) passed
 on the earlier macOS arm64 package `b36da18c7666` in 1,406 seconds.
@@ -3991,7 +4060,7 @@ small rows. Neither measures process RSS. The 86 [metadata retirement tests](../
 passed, including rejection of a missing or substituted ML-DSA-87
 countersignature on archived boot evidence during replay and verification.
 
-The [kind rotation drill](../../scripts/recovery/kind_rotation.py)
+The [kind rotation drill](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/recovery/kind_rotation.py)
 confirms the resumed pod, immutable checkpoint, original PVC and receipt
 digest for every restarted voter after catch-up. The drill writes the
 next fleet checkpoint only after these checks pass. The offline kind
@@ -5150,7 +5219,7 @@ fleet inventories and do not authorize retirement in a hosted environment.
 
 With CLI `35f101e9d318` and SDK `2a7ed385f830` on the same host, 1,403
 tests and 327 subtests passed across the [AWS](../../scripts/test_verify_aws_storage_encryption.py),
-[Google Cloud](../../scripts/test_verify_gcs_retirement.py), [kind](../../scripts/test_kind_recovery.py),
+[Google Cloud](../../scripts/test_verify_gcs_retirement.py), [kind](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/test_kind_recovery.py),
 [dependency](../../scripts/test_key_dependency.py) and [transport](../../scripts/test_transport.py)
 suites. The tests used simulated providers and local files. Nine focused
 issuer inventory and stopped-voter tests passed, including a missing
@@ -5612,7 +5681,7 @@ index to exercise the server path.
 
 ### Three-shard volume recovery and migration receipts
 
-The [volume drill](../../scripts/kind_encrypted_volumes.py) ran on a
+The [volume drill](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/kind_encrypted_volumes.py) ran on a
 disposable three-node kind cluster with Linux arm64 Debug CLI
 `496dc7ee0c6c` and the controller changes in `f789b4161b`. An earlier run
 stopped on HTTP 409 during the second data voter outage. It did not repeat
@@ -5622,7 +5691,7 @@ three data voters, replaced all six PVCs from offline archives and checked
 shard. The run took 814 seconds. The separately pinned report
 `a4ee1aea3123` replayed consistently.
 
-The [Lite drill](../../scripts/kind_encrypted_recovery.py) completed in
+The [Lite drill](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/kind_encrypted_recovery.py) completed in
 52 seconds on the same cluster. All seven rejection controls passed,
 including stale restore and rekey pins, mixed keys and a torn successor.
 Report `9cb949121e6d` replayed consistently. The cluster was deleted.
@@ -9550,7 +9619,7 @@ one open file until release. Cleanup checks the original generation and
 still relies on exclusive ownership of the scratch directory between the
 final check and unlink.
 
-The [kind account changes](../../scripts/kind_encrypted_voters.py) at
+The [kind account changes](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/kind_encrypted_voters.py) at
 `be1935737d` passed 458 offline checks. The three-shard drill now
 requires 54 envelopes including a separate account store on each of
 six voters. Earlier live receipts cover the earlier layout. At
@@ -9783,7 +9852,7 @@ cases including table-only and journal-only configurations.
 
 ### December 28 UTC local Kubernetes recovery
 
-The [volume drill](../../scripts/kind_encrypted_volumes.py) ran on a
+The [volume drill](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/kind_encrypted_volumes.py) ran on a
 disposable three-node kind cluster with three catalog voters, three
 data voters and three shards. The Linux arm64 CLI
 `4d1e80c9bd94` predates the merge of `febf5f8972`. The first
@@ -9795,7 +9864,7 @@ cause of that 503.
 The drill recorded 42 data and six catalog directory rotations, opened
 each data voter in isolation, replaced all six volumes and verified 54
 restored envelopes. Three writes succeeded after restore. The
-[report verifier](../../scripts/recovery/kind.py) accepted the
+[report verifier](https://github.com/antflydb/antfly/blob/87e94cbc29c3d37da7959b454b13d1b5f02df142/scripts/recovery/kind.py) accepted the
 volume report `8d9a5b1f706a` and the 55-second Lite report
 `fb676e4eca18` with independently pinned digests. A second replay
 with the shared evidence window produced identical results. These

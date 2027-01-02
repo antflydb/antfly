@@ -265,7 +265,7 @@ the recorded fixture set. It does not identify the Python interpreter,
 installed packages, compiler or host.
 
 The auditor checks the original input digests, reparses the component
-log, and verifies twelve drills in order. The first five cover migration,
+log, and verifies fourteen drills in order. The first five cover migration,
 controller takeover, rolling QuePaxa enrollment, remote reads and
 standby promotion. In both hot standby migration cases, the initial
 capture and the cold recovery must agree on the topology, encrypted
@@ -301,11 +301,17 @@ and prepared queries over both protected inputs. Both grant drills
 require the full set of mounted encrypted workspaces. Neither counts
 toward cold volume remounts.
 
-The final two drills exercise derived data access on encrypted Raft and
+Drills eleven and twelve exercise derived data access on encrypted Raft and
 QuePaxa clusters. Each requires the complete backend-specific set of
 cases and evidence of authenticated storage from each case. The auditor
 also checks the expected successful and denied reads at revocation
 boundaries and the QuePaxa statement grants on warm and cold readers.
+
+Drills thirteen and fourteen run the [local storage recovery scenarios](#local-storage-recovery-drills).
+The first covers Lite, catalog and data recovery. The second verifies a new
+six-volume fleet before and after physical replacement. The auditor checks
+each case against the candidate and rejects reused fleet evidence.
+
 During development, run individual cases with `recovery.local_transport`.
 A selected case cannot satisfy the release gate.
 
@@ -432,7 +438,7 @@ For GCP, capture the actual client, proxy, peer, GCS and Cloud KMS connections
 and restore a retained backup with the recovery identity. Verify cold reads
 with successor keys before approving retirement. Keep AWS S3, EBS and KMS
 verification tooling in this PR. AWS deployment in Colony is deferred.
-A local or kind run cannot establish provider identity, cloud inventory
+Neither local nor operator tests on kind establish provider identity, cloud inventory
 completeness or hosted recovery.
 
 ## Format and release policy
@@ -14265,7 +14271,7 @@ retained entries in both manifest exports before reporting the counts
 for each table mode.
 
 The [QuePaxa directory inventory](../scripts/recovery/quepaxa.py)
-derives the active owners for both kind and the packaged drills. Each
+derives the active owners for the local and hosted recovery drills. Each
 physical voter has one session store and one root apply store. Each
 active shard adds a WAL, group apply store, primary and change journal.
 Only the WAL changes identity with the membership epoch. Historical
@@ -14279,14 +14285,14 @@ reported ten dependencies after live rotation. It reported zero after
 rewrapping the retained copies and replaying four sealed archives for
 the outage or five for the drain. These counts cover only the local
 fixtures. The Linux package ran in isolated container storage with
-loopback peers, separately from the six-volume kind drill.
+loopback peers, separately from the physical volume replacement drill.
 
 The [directory receipt checks](../scripts/recovery/key_dependency.py)
 also compare the authenticated enrollment with the independently built
 replica path. On the server, each group’s `table-db` and its explicit
 `change_journal` use `graph`. Standalone session, apply and consensus
 log stores use `primary`. This distinction matters when sessions and
-tables share a wrapping key. The kind evidence records the role and
+tables share a wrapping key. The local evidence records the role and
 required WAL suite so the same checks run again during reconciliation.
 
 Stripped Debug macOS CLI `8516dcf77f89` passed the role checks in the
@@ -17786,7 +17792,7 @@ Before rotation the drills matched the complete set of directory
 envelopes on disk to independently constructed owner paths. The
 [shared receipt validator](../scripts/recovery/key_dependency.py)
 checks both key references, a changed envelope hash and unchanged store
-identity, index enrollment and WAL policy. The kind and hosted catalog
+identity, index enrollment and WAL policy. The local and hosted catalog
 drills use the same checks. Each old keyring had to fail with
 `error.Unavailable`. The drills removed the original directory keyrings
 before authenticating the stopped index files and recovering the voters.
@@ -21542,529 +21548,90 @@ file and memory readers require agreement between the snapshot format,
 witness protection and storage image. A valid package MAC alone cannot
 authorize a plaintext image paired with a protected witness.
 
-### Local Kubernetes recovery drills
+### Local storage recovery drills
 
-Use a disposable kind cluster with two workers and a control plane, such
-as Colony's `kind-config.yaml`. Use synthetic data and the default local
-`standard` StorageClass. Each drill obtains an isolated kubeconfig from
-kind, creates its own namespace and deletes it on exit. The runner reads
-the UID of the active `kube-system` namespace before and after each drill
-and records it as `cluster_uid`. Recreating a cluster under the same
-name changes this UID. The runner also reads the node names, UIDs and
-roles at both ends of each drill. It rejects terminating nodes and
-incomplete lists. The roster is limited to 256 nodes independently of
-the shard count. Run all four drills on the same cluster before
-teardown. These drills use no provider credentials. Run from the repository
-root with a local image built for the nodes. For Linux arm64 workers on
-Docker Desktop use
+Use the [packaged recovery tests](e2e/antfly/test_local_storage_recovery.py)
+to check database behavior on synthetic data. Both scopes need the
+multi-role `antfly` executable and the locked Zig E2E Python environment.
+Run the first scope on an ordinary local filesystem with loopback
+networking. Only the second needs mounted volumes.
 
 ```sh
-export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}"
-export no_proxy="$NO_PROXY${no_proxy:+,$no_proxy}"
-(cd zig && zig build antfly -j1 --prefix-exe-dir bin/linux-arm64 \
-  -Dtarget=aarch64-linux-gnu.2.36 -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -Dcpu=baseline \
-  -Dmetal=false -Dcuda=false)
-binary_sha256=$(shasum -a 256 zig/zig-out/bin/linux-arm64/antfly | cut -d ' ' -f1)
-image=antfly-recovery:local
-docker build --network=none -t "$image" -f - zig/zig-out/bin/linux-arm64 <<'DOCKER'
-FROM debian:bookworm-slim
-COPY antfly /usr/local/bin/antfly
-DOCKER
-kind load docker-image "$image" --name "$CLUSTER"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" >kind-lite.json
-uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" >kind-catalog.json
-uv run --no-project --python 3.12 --with blake3 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-data.json
-uv run --no-project --python 3.12 --with cryptography --with blake3 python scripts/kind_encrypted_volumes.py \
-  --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-volumes.json
-PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \
-  kind-volumes.json --audit kind-volume-recovery --binary-sha256 "$binary_sha256" --shards 3
+uv sync --locked --project zig/e2e/antfly
+export PYTHONPATH=scripts
+python=zig/e2e/antfly/.venv/bin/python
+binary=zig/zig-out/bin/antfly
+
+"$python" -m recovery.local_transport --binary "$binary" \
+  --focus local-storage-recovery >local-storage.json
+
+# Run only on a host that can create and mount disposable encrypted disks.
+"$python" -m recovery.local_transport --binary "$binary" \
+  --focus local-volume-replacement >local-volumes.json
 ```
 
-Save stdout separately from progress messages on stderr. The last command
-rechecks a single JSON report offline against the separately supplied build
-digest and drill name. It also accepts `kind-lite-recovery`,
-`kind-catalog-rotation` and `kind-data-rotation` for the corresponding
-drills. A saved report must include its cluster name and UID. The verifier
-rejects duplicate fields and mismatched recovery stages. A `consistent`
-result establishes internal agreement only. Preserve reports
-in a trusted location and authenticate their provenance separately. The
-verifier cannot independently establish when the drills happened,
-identify a deployed cluster or authorize key retirement from this evidence.
+Each command writes a JSON report on success. Use `--list-cases` with a
+focus to inspect the case names. Use `--case` for diagnosis. The
+[release audit](#recheck-an-existing-local-release-report) requires
+both complete scopes against one pinned candidate.
 
-To check all four reports together, record each SHA-256 digest when
-the drill finishes. Keep the digests separate from the reports. For
-example, the following command requires a matching candidate, cluster
-name, cluster UID, node roster and shard count, with the oldest reported
-start in the last hour. The suite summary includes the common
-`node_roster` once. A saved individual report without a roster can still
-be inspected separately. The suite requires fresh reports that identify
-the nodes.
+| Scenario | Required observations |
+| --- | --- |
+| Lite backup and recovery | Rekey the archive, reject stale digests, torn bytes and incorrect keys, restore to a separately keyed file, then reopen it independently and compare the document and full scan. |
+| QuePaxa catalog rotation | Rotate one of three voters at a time. Commit a new table during each outage and after each rejoin. Recover seven table identities after a complete shutdown and commit an eighth. |
+| QuePaxa data rotation | Run three catalog and three data processes. Write across three shards while changing one voter at a time. Check each isolated data voter without a donor, recover the cold catalog, then commit and read new rows on every voter. |
+| Physical volume replacement | Repeat the data workload on an independent fleet. Stop all six voters, authenticate all six copies, replace every disk, verify restored placement and checkpoints, then commit a new write to every shard. |
 
-```sh
-PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \
-  --audit kind-recovery-suite --cluster "$CLUSTER" --shards 3 \
-  --binary-sha256 "$binary_sha256" --max-age-seconds 3600 \
-  --receipt kind-lite.json "$lite_sha256" \
-  --receipt kind-catalog.json "$catalog_sha256" \
-  --receipt kind-data.json "$data_sha256" \
-  --receipt kind-volumes.json "$volumes_sha256"
-```
+The [cluster adapter](../scripts/recovery/local_cluster.py) uses the
+[local process supervisor](bench/consensus/hosted_agent_recovery.py)
+for port reservation and process cleanup. Each voter gets a private
+root and an independent authentication key. The fixture removes the
+old directory keyrings before restarting the voter and omits the
+bootstrap password. Recovery must authenticate the existing admin
+account after an anonymous request is rejected.
 
-The [verifier](../scripts/recovery/kind.py) checks each raw report,
-then rechecks every file identity and the observation window before
-emitting one local result. Missing or repeated drills fail the suite.
-The time window covers the whole run, including time spent verifying it.
+[Rolling rotation](../scripts/recovery/local_rotation.py) stops the
+worker at durable boundaries and resumes from the original checkpoint.
+The fixture authenticates the journal controls while each voter is
+stopped. After restart it checks the full directory and authentication
+envelope roster while the journal advances. The
+[report validator](../scripts/recovery/local_fleet.py) checks owners,
+key dependencies, placement, progress and row counts. The combined
+audit rejects reused voter identities, storage, checkpoints and
+envelopes across scenarios. These observations cover disposable
+voters only. Retirement still requires a separate inventory of retained
+copies, archives and live readers.
 
-Replay emits `report_sha256` for the exact bytes it checked. When the
-original report digest is available from a trusted record, supply it as
-`--report-sha256`. Replay then checks the report against that digest in
-addition to the expected binary. It rejects a report replaced during the
-check, even when the replacement contains identical bytes.
+#### Physical replacement prerequisites
 
-[Rotation receipt verification](../scripts/recovery/kind_receipts.py)
-reconstructs the expected store paths and owners for each voter. It checks
-the shared WAL incarnation, application and group, the per-voter root,
-the successor key references and the old-key rejection results. It rejects
-duplicates across the catalog and data inventory. At cold reopen the drill
-derives each data root from its on-disk checkpoint and compares the owner
-and envelope hash with the rotation receipt. The live drill checks the root
-format version and CRC and rejects replacement or duplication of a root.
-The data and volume drills use epoch-one QuePaxa voters with the
-original WAL. They pin the settled checkpoint for each shard before,
-during and after each data restart. The stopped rotation steps compare
-the original checkpoint and root identity before changing an envelope.
-Volume replacement repeats the check on each copy before deleting the
-source claims and again on the restored claims before restart. A selected
-or staged generation, restored snapshot cursor, handoff archive or
-interrupted transfer stops this drill. These layouts require the separate
-[consensus rotation procedure](../scripts/recovery/consensus_rotation.py)
-and its full retained inventory.
+The volume focus enables the [encrypted filesystem fixture](e2e/antfly/encrypted_volumes.py).
+It uses six simultaneous sparse, encrypted APFS images on macOS or
+LUKS2 devices with ext4 on Linux. Linux needs six free loop mappings,
+access to loop-control and device-mapper, `CAP_SYS_ADMIN`,
+`cryptsetup`, `mkfs.ext4`, `mount` and `umount`. The first set of disks
+is detached before the replacements are mounted. A skipped, missing
+or partial run cannot qualify this scope.
 
-The local recovery fixtures use the
-[WAL selector](../scripts/recovery/quepaxa_journals.py) when checking
-compacted voters. They reread the file identities after a live
-observation and use one pinned physical inventory for a stopped voter.
-A bad selector cannot fall back to the initial WAL.
+The [copy fixture](../scripts/recovery/local_volumes.py) binds each
+authenticated archive to the candidate, restart, placement and
+observed checkpoint. It rechecks all sources and the stopped journal
+positions after the last capture and before detaching the first disk.
+Each image has a fresh temporary archive key. The reader verifies the
+complete authenticated stream in an encrypted spool before installing
+files, then compares the restored bytes and physical identities.
+The 128 MiB limit per fixture archive keeps this a small recovery test.
+Use the separate restore benchmarks for large backups.
 
-In the kind data and volume drills, each restart must preserve progress.
-During the outage, both surviving voters must read the new rows locally
-and advance beyond the highest pre-restart index. The returning voter
-must read those rows locally and reach the highest survivor index before
-the next write. Each isolated reopen must preserve the observed progress.
-The volume drill also checks every restored shard before the first write
-on the replacement disks. Each recovery write must advance every replica
-of every shard.
+#### What belongs in Colony
 
-Before issuing the first batch, wait for complete voter reports from all
-three catalogs. A placement intent can precede the first full report. A
-full refresh can take 60 seconds, so the drill allows up to 120 seconds
-for the complete observation and discards partial rounds. The write
-deadline remains 45 seconds. An unknown commit outcome ends the fixture.
-
-At each data restart, the drill requests a linearizable snapshot from
-each catalog replica before stopping the voter, during the outage and
-after rejoin. Each observation must match the original voter identities
-and placement generations. During the outage the drill ignores only the
-stopped voter's cached heartbeat. It checks all placement intents and the
-original voter fingerprint. It repeats the full check after each catalog
-restart, quorum recovery and volume replacement.
-
-The replay command requires Python `blake3` for data and volume reports.
-It checks checkpoint checksums, application IDs against the WAL owners,
-snapshot boundaries, and matching prefix hashes for each observed log
-position. A cold reopen also verifies the prefix against the log. Reports
-from earlier builds without these checkpoints cannot qualify a new run.
-The volume report links every source PVC to the rolling inventory and
-requires distinct replacement claims, physical volumes and sealed
-archive digests. Each capture authenticates its voter, WAL incarnation,
-binary, ordered shard groups, placement, rotation receipt, checkpoint
-when present, and source volume identity as associated data. Replay
-checks `capture_sha256` against that identity and the sealed archive's
-length and digest. This rejects a swap of two otherwise valid captures
-in a pinned report. The live worker alone has the transient decryption
-key. Regenerate volume reports that predate this field. No database or
-backup conversion is required for this evidence change.
-
-On Kubernetes v1.37.0, the stripped Debug Linux arm64 binary
-`2c349093904afe18f0d32f2900a9783c55b6b8cb0d2dbf1aa4dd9289d4ee78b4`
-passed the Lite and three-shard volume drills. For each of the nine
-shard observations during the three voter outages, both survivors advanced and the returning voter reached
-their applied index. The drill reopened all three data voters individually,
-restored 48 envelopes onto six replacement volumes and verified one new
-write per shard after volume restore. Replay rejected copies with a
-missing survivor, stale returning cursor, missing placement report, stale
-post-restore checkpoints or a reused volume claim.
-
-| Local drill | SHA-256 of the report that passed offline replay |
-|---|---|
-| Lite | `ca92f517a3b52ce49715a4867396de92e409502992a2e07aeab12a1e6eb417eb` |
-| Three-shard volume recovery | `24d8170007b36b293f64e7ba7141a5780126a6330901cb7911db3eabd5dfe0b9` |
-
-Earlier local runs used the report format current at the time.
-
-The stripped Debug Linux arm64 binary `5215915b6271` passed catalog
-rotation and Lite recovery on a three-node kind cluster. The catalog
-drill interrupted each voter after the first rewrap, recovered with the
-successor and checked WAL controls for all six catalog stores. Both
-reports passed offline replay with the binary and report digests.
-
-The same package passed the three-shard volume drill. It rotated 42 data
-and six catalog envelopes, verified 162 WAL control digests, reopened
-all three data voters in isolation, and recovered onto six replacement
-volumes. Each shard accepted a fresh write after recovery and another
-after volume restore. Offline replay returned `consistent` for report
-SHA-256 `acfc38249ab87273f7d97f70b1ea91063d6d2725e82861f9a09a060368ecc1ba`.
-
-With the checked root and applied-index observations, the same Linux
-package passed a separate three-shard data rotation on kind. The drill
-rotated 42 data and six catalog stores, made nine writes while data
-voters were offline, reopened each data voter in isolation, then committed
-three more writes after quorum recovery. All voters checked 24 rows.
-Offline replay returned `consistent` for report SHA-256
-`6e65dabba8967c0de59b092d28efa3449e8e523f91cfa4f21043345e79846d38`.
-The drill does not force a snapshot installation. The restored and
-pending snapshot layouts have separate decoder tests.
-
-Batch requests use the remaining 45-second write budget. Each verification
-read uses the remaining time in its own 45-second window. Earlier runs
-hit the eight-second HTTP timeout on a three-shard write. A timed-out
-write terminates the drill because its outcome is unknown. Start a fresh
-fixture for a new attempt.
-
-The stripped Debug Linux arm64 binary with SHA-256 prefix
-`ac7a6f05c90b` passed the Lite drill on a three-node kind cluster with
-Kubernetes v1.37.0. The drill checked the binary digest against the build
-and verified the restored file and document after the replacement
-archive key was removed from the cluster.
-
-The six-volume kind drill passed with the stripped Linux arm64 Debug
-binary from `03f450d092` (SHA-256
-`9dfb7c70c826db030a9a96bec8b9099828776f6de85181234764b229910ecfab`).
-It rotated 18 data stores, including one session store per voter, and
-six catalog stores. The drill checked all 24 distinct store identities
-and compared the envelope hashes from authenticated rotation receipts
-with the files on cold reopen and again on six replacement volumes.
-All three data voters reopened in isolation. After quorum recovery and
-a further write after volume restore, every voter read all nine rows.
-Hosted IAM, KMS and snapshot retention require separate qualification.
-
-The three-shard repeat used Linux arm64 binary `528413720ade` and the
-role-aware receipt verifier. It rotated 42 data and six catalog envelopes.
-Each isolated data voter read 21 rows. The drill restored all six volumes,
-verified all 48 envelopes and reached 27 writes including three after
-restore. Offline replay accepted the three-shard inventory and rejected
-the same report with an expected shard count of one. This used local
-kind storage and a different binary from the macOS vector recovery tests.
-
-The older 15-store measurements below predate session encryption.
-
-The first six-volume run timed out on table creation. The data and volume
-drills now wait for a linearizable catalog snapshot with live status reports
-from all three data voters before submitting that write. A fresh run with
-the same pinned package verified rotation of 15 data stores and six catalog
-stores. Each data voter reopened independently and read all seven rows.
-After a new quorum write, the drill archived all six PVCs, replaced them
-with six distinct claims and backing volumes, and restored them. All data
-voters read the nine rows after the final write. This local drill used
-synthetic encrypted archives and the kind storage provisioner.
-
-The [Lite drill](../scripts/kind_encrypted_recovery.py) writes an encrypted
-archive, removes the writer pod and key, and rotates the archive data key
-in a second pod. A third pod restores the rekeyed archive from a read-only
-mount onto a fresh PVC. The final pod mounts only the destination PVC and
-file key. It verifies a known document and checks the entire closed file.
-The [drill library](../scripts/recovery/drills.py) uses the same document
-identity and digest check on kind, GCS and S3. Keyless Lite status must
-exit with code 1, emit no data and report `LiteFileKeyRequired`. A missing
-file, unrelated error or failed process cannot establish key enforcement.
-
-The kind Lite receipt includes both authenticated archive descriptors
-and eight rejection checks. A wrong source digest or an unsupported
-rekey cipher must prevent the rotation pod from publishing a successor.
-The recovery pod must reject
-the successor when given the original digest, then restore it with the
-verified successor digest. The other checks cover both directions of
-the key swap, a torn successor and the wrong or missing destination key.
-Offline replay requires different stream IDs and ciphertext digests
-and checks the exact rejection diagnostics. Regenerate earlier receipts
-that omit these checks. At each handoff the drill checks the binary digest
-and requires each mounted artifact to be a nonempty regular file with
-one link. It compares the file length and digest with the producer's
-receipt and requires the authenticated payload length to survive rekeying.
-Retaining the original archive still requires retaining its decryption key.
-
-The stripped Linux arm64 Debug binary `c5076a2202f5` passed the four-pod
-drill and offline receipt replay on a disposable single-node kind cluster.
-This verifies pod and volume replacement on one host.
-
-The kind report hashes the complete canonical JSON source for
-`document_sha256`. Older kind reports
-hashed only the marker string. The local packaged CLI test removes the
-source file and writer key before restoring with independent archive and
-destination keyrings. This exercises the cloud restore path after download.
-Provider identity, permissions and object retention require separate drills.
-
-The kind and offline rotation tools share the native envelope commands
-and WAL control registry. The kind drills use logged stores throughout.
-For each envelope the pod authenticates the marker and current WAL
-index, checks checkpoint and replay indexes when present, and rejects
-plaintext seek lists. It repeats those checks with the successor after
-each rewrap, including the first interrupted write. A renewed worker
-checks every store before any further writes.
-
-Live pod logs must supply the native control receipts bound to the
-corresponding envelope. Only the immutable rotation checkpoint can
-supply the compact map of control digests. The worker compares those
-digests before and after rotation. Offline replay checks each voter's
-`wal_controls_sha256` against the reported store paths and control
-digests. Keep the original report pinned independently. An internal
-consistency check cannot establish who produced the report.
-
-The kind pod making the first change checks every predecessor on its own
-mounts. After an interruption the next pod verifies each store with either
-its original ring or, after explicit key unavailability, its replacement.
-Both sets of keyring files must be present and nonempty. Only after this
-full pass does it resume pending writes. Before replacing the interrupted
-pod the controller compares its predecessor receipts with the pinned
-inventory, including the store identity and digest. A failure during a write still
-requires inspection of the durable envelopes on retry.
-
-The [QuePaxa catalog drill](../scripts/kind_encrypted_voters.py) uses three
-voters on distinct nodes and rewraps the journal and metadata projection
-on each PVC. It checks catalog writes during each outage and compares
-table identities after rejoin. It then stops the entire catalog,
-removes the old key Secrets and reopens the three original PVCs in
-recovery mode. Every endpoint must return the same name-to-ID mapping
-before the drill creates one more table.
-
-Stripped Linux arm64 Debug package
-`32720b3e51d5` passed both drills on three kind nodes. All six catalog
-stores retained their IDs and rejected their former keys. Seven writes
-succeeded, including one during each voter outage. The Lite drill also
-rejected an archive requiring the old key and a truncated archive before
-publication. The follow-up package `66803e7d29d0` passed both drills
-with strict version 1 descriptors. The [shared verifier](../scripts/recovery/kind.py)
-matches each key and store owner and checks that rewrapping preserves
-the store ID, index enrollment and required WAL cipher.
-
-The stripped Linux arm64 Debug binary `c5076a2202f5` also passed the
-three-node catalog and three-shard data drills. Offline replay matched
-the catalog report `a089d8f7ad06` and data report `7af4d61016fc`. The
-combined drill compared the interrupted pod's predecessor receipts with
-the inventory for each of six voters. It verified 42 data envelopes and
-six catalog envelopes, nine writes during data voter outages, 21 local
-rows on each isolated data voter and three writes after recovery. This
-run exercised the revised Python controller with a cached Linux binary.
-It does not qualify subsequent Zig changes or hosted storage.
-
-The [data drill](../scripts/kind_encrypted_data.py) and volume drill default
-to one shard. Pass `--shards 3` to exercise three ranges on three QuePaxa
-data voters alongside three catalog voters. Supply the same count to
-offline replay to reject evidence from a different topology. Each batch
-writes one document per range, including when a data voter is offline.
-The drill checks contiguous range boundaries, placement and group order.
-
-Two successive pods rewrap the root apply store and transaction session
-store once per data voter. Each shard adds a WAL, group apply store,
-table primary and change journal. With three shards the drill rewraps
-42 data envelopes and six catalog envelopes. Each of the six voters
-also has an independently keyed account store. The replacement pod
-starts with the new directory keys and the original account key.
-[Volume recovery](../scripts/recovery/kind.py) checks all 54 reopened
-envelopes. It compares the directory paths and hashes with the rotation
-receipts and each account envelope with that voter’s original digest.
-
-Public reads can route to a different replica. Before the first rotation,
-after each of the three data and three catalog rotations, and after cold
-recovery, the drill also reads every expected row locally on each data
-voter. It checks the shard group and placement, all six original PVC
-UIDs and the catalog table identities before proceeding. Both drills
-reject duplicate store IDs before advancing to another voter.
-
-For both catalog and data voters, the `prepare-rotation` init container
-authenticates every predecessor without changing an envelope. It prints
-an inventory marker and exits with code 77. A rotation worker verifies
-the exit, marker, pod specification and original receipts. It writes
-only selected inventory fields, the preparation pod UID and the plan
-digest to an immutable ConfigMap. The plan binds the binary, targets,
-voter, PVC UID and three pod manifests. A resource-version-conditional
-PVC annotation pins the digest of the record and ConfigMap UID. Before
-that pin exists, recovery requires the original inventory pod and
-matching receipts. Recreating the ConfigMap after pinning fails closed.
-
-[The local drill](../scripts/recovery/kind_rotation.py) stops a separate
-worker at each of [six boundaries](../scripts/recovery/kind.py) per voter.
-
-1. Create the checkpoint ConfigMap.
-2. Pin the checkpoint on the PVC.
-3. Delete the inventory pod.
-4. Interrupt the rotation after the first rewrap.
-5. Delete the interrupted pod.
-6. Create the replacement pod.
-
-After the fifth stop the volume is partially rewrapped and both earlier
-pods are gone. The next worker recovers from the pinned inventory without
-either pod’s logs. Each worker receives the plan and reads recovery state
-from Kubernetes. The supervisor independently pins the first checkpoint,
-compares its binding after every worker exit, and checks the interrupted
-pod's manifest and predecessor receipts before recovery proceeds.
-The injected interruption pod exits with code 78 before the
-voter can start. Deletion uses a Kubernetes UID precondition. Workers
-check the PVC, Secrets, mounts, image and commands against the plan
-before accepting an existing pod. For each directory selected for
-rotation, including the first, the final init container rewraps only
-if the predecessor still authenticates. Every rotated store must reject
-the predecessor and authenticate with the successor. The account store
-must still authenticate with its original key.
-[Offline tests](../scripts/test_kind_recovery.py) also interrupt the CLI
-after each write and retry from stored envelopes.
-
-The `rotation_restarts` array binds each voter to its original PVC UID,
-checkpoint digest and three distinct pod UIDs. The verifier checks
-uniqueness across voters and compares every rejoin with the same PVC
-inventory. After collecting each init container log by pod name, the
-drill checks its UID and termination status again. It rechecks both the
-immutable checkpoint and the PVC pin after the interruption and final
-logs, and before creating a replacement. A terminating pod, checkpoint
-or PVC cannot establish recovery. The interruption marker must be the
-last line, and predecessor rejection requires exit 1 and a final storage
-CLI diagnostic ending in `(error.Unavailable)`. Offline tests exercise
-pod replacement during each log read, checkpoint replacement and loss
-of the final PVC pin.
-These checks assume a trusted Kubernetes control plane and
-restricted access to the PVC annotations, pods and Secrets. The drill
-keeps the supervising harness alive. It does not exercise Colony
-controller failover or recovery after loss of the namespace.
-
-On three local kind v1.37.0 nodes, stripped Linux arm64 Debug package
-`9dfb7c70c826` passed the catalog and six-voter volume drills with all
-five worker exits per voter.
-The catalog drill completed eight writes, three during outages. The
-volume drill verified 18 data and six catalog rewraps, read seven rows
-on each isolated data voter, restored 24 envelopes on six new PVCs and
-completed nine writes including one after restore. These runs used the
-previously built Linux package and synthetic keys. They do not qualify
-a hosted cluster or a production controller restart.
-
-The `rolling_checks` array records each completed rejoin in order with
-the voter, PVC UIDs and table count. The data drill also records the
-group and local row count per voter. These observations cover a local
-rewrap exercise. Retirement still requires independent successor-only
-recovery evidence and retained dependency reconciliation.
-
-For the isolated recovery phase, the drill deletes the generation-one
-data key Secrets. It then starts one data pod at a time with its
-original PVC and replacement keys, without the rotation init container.
-The catalog remains online. Each voter must read every expected document
-through its local group endpoint while both data peers are absent. The
-report records the PVC UID and row count per voter in
-`isolated_reopens`.
-
-With all data pods stopped, the drill stops all three catalog pods and
-checks that the namespace contains no pods. It deletes the old catalog
-key Secrets and starts the catalog alone in recovery mode. It checks
-each original PVC UID, all table identities and the shard placement
-before restarting the data tier. Finally it commits one more document
-and checks all three local projections and shard placement. The report
-separates `catalog_rotations` from data `rotations` and records the
-recovered catalog PVCs and table count in `cold_catalog`. This scenario
-retains the volumes, cluster credentials and snapshot transfer key. Loss
-of the volumes requires a separate backup restore.
-
-The [volume replacement drill](../scripts/kind_encrypted_volumes.py)
-runs the combined drill, then stops all six processes again. It uses
-read-only mounts in helper pods without database keys to capture the
-offline files with GNU tar and gzip. The local runner seals each copy
-with AES-256-GCM before writing it to a temporary directory outside
-Kubernetes. It binds the cluster incarnation, voter and source PVC UID
-to each copy. Capture has a 90-second deadline covering both reads and
-producer exit. The runner releases each compressed input before reopening
-the sealed copy and compares plaintext digests. Before deleting any
-claim, it rechecks all six archive lengths and digests and the complete
-PVC-to-volume mapping. Each deletion carries a UID precondition. Each new PVC must have a new UID and
-bind to a different physical volume from every source. Restore helpers
-follow the same per-role pod anti-affinity as the database processes.
-This puts the three catalog volumes on distinct nodes and does the
-same for the three data volumes when using local-path storage.
-The drill verifies the extracted files against the authenticated copy
-before launching the catalog and then the data voters. It checks local
-reads and requires another write to reach all three projections. It
-checks all restored PVC and volume bindings before and after that write.
-
-These physical copies are disposable test fixtures bounded to 128 MiB
-compressed per voter. The archive key lives only in the running test.
-The drill retains the namespace, services, identity Secrets and current
-keyrings. It tests loss of all six database volumes within that cluster.
-Portable backup compatibility, long-term key escrow and recovery in a
-new Kubernetes cluster require separate evidence.
-
-The streaming drill passed on three local kind nodes using the existing
-stripped Linux arm64 Debug package `9dfb7c70c826`. Six sealed copies
-totaled 1,616,032 bytes. All 24 envelopes verified on fresh PVCs and
-the ninth write succeeded after recovery. Offline replay also passed.
-
-A separate three-shard run used the earlier Linux arm64 development
-binary with SHA-256 prefix `368cb966c08d`. Each isolated data voter
-read 21 rows. The six sealed copies totaled 5,140,708 bytes. All 48
-directory envelopes matched after restore. The drill wrote 27 rows
-in total, including nine while a voter was offline and three after
-volume replacement. Replay accepted the three-shard report and rejected
-it for a one-shard target. This run predates the latest QuePaxa split
-proof decoder and does not qualify that change.
-
-The larger measurements below use synthetic data outside the cluster.
-
-The [volume helper](../scripts/kind_encrypted_volumes.py) streams capture
-into the existing AES-256-GCM format. It uses the voter, cluster incarnation
-and source PVC identity as associated data. Restore reads up to 1 MiB at a
-time into a [temporary encrypted spool](../scripts/recovery/spool.py).
-The spool reader becomes available only after the complete stream passes
-size, tag and any supplied receipt checks. Extraction and comparison each
-rewind the verified spool and feed tar over a pipe with a 90-second
-deadline. Allow extra disk space for one encrypted spool per active
-restore. The temporary key is independent of the archive key.
-
-On Python 3.12.11 with cryptography 51.0.1, `tracemalloc` around
-`unseal` and a plaintext digest measured these peak Python allocations.
-The streaming test supplied the retained ciphertext receipt and compared
-the plaintext digest with the input. The baseline held the entire
-ciphertext and plaintext together.
-
-| Compressed fixture | Previous | Streaming |
-|---:|---:|---:|
-| 1 MiB | 2 MiB | 3.0 MiB |
-| 16 MiB | 32 MiB | 3.3 MiB |
-| 64 MiB | 128 MiB | 3.3 MiB |
-| 128 MiB | 256 MiB | 3.3 MiB |
-
-Streaming seal used about 1 MiB of traced memory with a preallocated
-1 MiB input block. A separate 128 MiB synthetic pipe test measured
-5.0 MiB peak across capture, seal, unseal and both output passes. Each
-receiver checked the SHA-256 digest of its input. These measurements
-exclude subprocesses, native allocations, filesystem caches and the
-database engine.
-
-Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
-and both rolling drills. The six catalog and fifteen data stores
-retained their identities. The verifier required the old key to report
-`error.Unavailable` followed by a successful open with the replacement.
-Each rolling drill completed seven writes, including three during
-outages. A repeat on three kind nodes with the same package verified
-three, five and seven rows on every data voter after successive data
-rotations and seven throughout catalog rotation. These results apply
-to that binary only. The data drill then recovered all seven rows
-independently from each of three distinct PVCs and verified the eighth
-write locally on all voters after rejoin. The standalone catalog
-recovered seven table identities and accepted an eighth table creation
-after restart.
-
-This build increases the private catalog HTTP handler stack reservation
-to 32 MiB on Linux Debug after a registration stack overflow on the
-six-pod fixture. Release settings retain their previous defaults.
-
-Keep these local results separate from operator reconciliation, fleet
-retirement, cloud volume encryption, IAM and retained provider backup
-evidence.
+Run kind in Colony to exercise the actual Kubernetes operator. Check
+storage-class selection, PVC creation and rebinding, scheduling,
+mounted key references, reconciliation after interruption, backup
+scheduling, and operator-driven rotation and restore. Keep GCP volume
+snapshots, IAM, Cloud KMS and deployed hybrid TLS checks on approved
+hosted infrastructure. AWS qualification stays offline. The local
+reports establish database behavior and carry no operator or hosted
+attestation.
 
 ### Restore completion evidence
 
