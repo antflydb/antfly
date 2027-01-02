@@ -780,6 +780,9 @@ pub const PlanCompute = struct {
     nodes: std.ArrayList(*Node) = .empty,
     /// Freed handles kept for reuse (`destroyHandle`).
     spare_handles: std.ArrayList(*Handle) = .empty,
+    /// Pending nodes recorded before the current forward began
+    /// (`abandon` runs them rather than discarding them).
+    forward_nodes_start: usize = 0,
     /// This forward's read order of tensors earlier forwards made
     /// (`Options.earlier_by_order`), by handle id.
     earlier_order: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -1391,6 +1394,7 @@ pub const PlanCompute = struct {
         }
         self.epoch_base = self.next_id;
         self.earlier_order.clearRetainingCapacity();
+        self.forward_nodes_start = self.nodes.items.len;
         self.segment_ordinal = 0;
         self.frame_declined = false;
         // A backend that plans device allocations frames only forwards that
@@ -1472,13 +1476,23 @@ pub const PlanCompute = struct {
         defer self.dropGuide();
         self.replayBreak("the forward failed");
         if (self.carried_frame) self.cancelFrame();
-        for (self.nodes.items) |node| self.discard(node);
-        self.nodes.clearRetainingCapacity();
-        _ = self.arena.reset(.retain_capacity);
+        // Calls made before the forward began (a trainer's uploads between
+        // steps, its frozen weights at startup) belong to the caller, not to
+        // the failed forward: they still run. Discarding them left their
+        // results without tensors, and the next step failed on the first.
+        const before = if (self.key != null) @min(self.forward_nodes_start, self.nodes.items.len) else 0;
+        for (self.nodes.items[before..]) |node| self.discard(node);
+        self.nodes.shrinkRetainingCapacity(before);
         self.deferred_error = null;
         if (self.key != null) self.endArenas(false);
         self.endTemporaries();
         self.key = null;
+        if (before == 0) {
+            _ = self.arena.reset(.retain_capacity);
+            return;
+        }
+        self.flush_cause = "abandon";
+        self.flush() catch {};
     }
 
     fn endTemporaries(self: *PlanCompute) void {

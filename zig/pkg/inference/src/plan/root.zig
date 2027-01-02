@@ -685,6 +685,28 @@ pub fn printProfile(plan: *const PlanCompute, forwards: usize) void {
     });
 }
 
+test "plan compute abandon runs the calls made before the forward began" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Recorded between forwards (a trainer's startup upload), then a forward
+    // that reads it fails.
+    const weight = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    defer cb.free(weight);
+    const doubled = try cb.add(weight, weight);
+    defer cb.free(doubled);
+    plan.begin(key("abandoned", &.{2}));
+    const lost = try cb.relu(doubled);
+    cb.free(lost);
+    plan.abandon();
+    const values = try cb.toFloat32(doubled, a);
+    defer a.free(values);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, values);
+}
+
 test "plan compute matches eager execution and drops unread work" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
