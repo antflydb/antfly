@@ -3037,6 +3037,7 @@ test "VOPR scenario registry records and exactly replays every context-free doma
         "index-ownership",
     };
     for (cases, 0..) |scenario, index| {
+        errdefer std.debug.print("VOPR registry scenario={s} seed={d}\n", .{ scenario, 0xA17F_C000 + index });
         const transitions = try defaultCampaignTransitions(scenario);
         var artifact = try recordCampaignScenario(alloc, scenario, 0xA17F_C000 + index, transitions, 0xA17F_C000);
         defer artifact.deinit();

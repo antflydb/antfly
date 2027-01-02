@@ -206,7 +206,7 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
         }
         pub fn collect(w: *World, sink: *vopr.collector.Sink) !void {
             try sink.add("recovery", switch (w.failure) {
-                .pending => return,
+                .pending => "pending",
                 .minority => "minority",
                 .lost_reply => "lost-reply",
                 .lost_votes => "lost-vote-replies",
