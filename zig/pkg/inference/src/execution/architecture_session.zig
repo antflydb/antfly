@@ -22617,12 +22617,15 @@ test "BERT on Metal and CUDA runs only through plans and matches the direct forw
     try built.skipUnlessPayload(.bert);
     const model = platform.env.getenv("ANTFLY_TEST_BERT_MODEL") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
-    const session = if (comptime build_options.enable_metal)
-        try createMetalSession(a, model)
+    const session = (if (comptime build_options.enable_metal)
+        createMetalSession(a, model)
     else if (comptime build_options.enable_cuda)
-        try createCudaSession(a, model)
+        createCudaSession(a, model)
     else
-        return error.SkipZigTest;
+        return error.SkipZigTest) catch |err| {
+        std.debug.print("BERT session load failed: {t}\n", .{err});
+        return err;
+    };
     defer session.close();
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     const cfg = switch (self.arch_config) {
