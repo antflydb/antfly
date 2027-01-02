@@ -27,6 +27,21 @@ from test_local_lite import lite_report
 from test_local_receipts import _rotation, fleet_report
 
 
+@pytest.mark.parametrize("elapsed_us", [499999, 500000, 500001])
+def test_lite_cold_restore_fits_the_observed_run(elapsed_us):
+    binary = "ad" * 32
+    report = {
+        "started_at": "2027-01-02T00:00:00+00:00",
+        "finished_at": f"2027-01-02T00:00:00.{elapsed_us:06d}+00:00",
+        "local_storage_recovery": {"case": lite_report(binary)},
+    }
+    if elapsed_us < 500000:
+        with pytest.raises(ValueError, match="timing outside run"):
+            local_cluster.verify_run(report, {"case": "lite"}, binary)
+    else:
+        local_cluster.verify_run(report, {"case": "lite"}, binary)
+
+
 @pytest.fixture
 def cluster(tmp_path):
     root = tmp_path.resolve()

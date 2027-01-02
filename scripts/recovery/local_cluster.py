@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 from .authority import digest_pinned, pin_file
+from .drill_report import run_time
 from .generations import current_generations, scratch_identity
 from .key_dependency import valid_nonempty_pin
 from .local_fleet import verify_fleet
@@ -62,6 +63,24 @@ def verify_set(receipts, binary_sha256):
         if receipt["binary_sha256"] != binary_sha256:
             raise ValueError("local storage candidate changed")
     reconcile(receipts.values(), set())
+
+
+def verify_run(report, cases, binary_sha256):
+    """Check the same local run on collection and offline release replay."""
+    receipts = {
+        cases[name]: row for name, row in report["local_storage_recovery"].items()
+    }
+    verify_set(receipts, binary_sha256)
+    start = run_time(report.get("started_at"))
+    finish = run_time(report.get("finished_at"))
+    # Run timestamps preserve microseconds. The cold restore includes
+    # the verified rekey, so its elapsed time bounds both observations.
+    if finish < start or (
+        "lite" in receipts
+        and receipts["lite"]["lite"]["rekey_to_verified_restore_seconds"]
+        > (finish - start).total_seconds()
+    ):
+        raise ValueError("local recovery timing outside run interval")
 
 
 def reconcile(receipts, seen):

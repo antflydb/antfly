@@ -422,13 +422,7 @@ def _storage_drill(name, focus, *, mounted=False):
             drill_report.require_fields(report, field, "volume_recovery")
         else:
             drill_report.require_fields(report, field)
-        local_cluster.verify_set(
-            {
-                local.LOCAL_STORAGE_CASES[case]: row
-                for case, row in report[field].items()
-            },
-            pins["antfly"][1],
-        )
+        local_cluster.verify_run(report, local.LOCAL_STORAGE_CASES, pins["antfly"][1])
 
     return name, focus, check
 

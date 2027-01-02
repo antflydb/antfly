@@ -4028,19 +4028,16 @@ def qualify_focused(
         raise ValueError("embedded storage inputs changed during qualification")
     if kms_inputs is not None:
         timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
+    report = report_run(scope, tools, builds, started, cases, timings)
     if focus in _LOCAL_STORAGE_TESTS:
         from . import local_cluster
 
-        receipts = timings.get("local_storage_recovery")
+        receipts = report.get("local_storage_recovery")
         if not isinstance(receipts, dict) or receipts.keys() != selected_cases(
             matrix, selection
         ):
             raise ValueError("incomplete local storage recovery evidence")
-        local_cluster.verify_set(
-            {LOCAL_STORAGE_CASES[name]: row for name, row in receipts.items()},
-            builds["antfly"][1],
-        )
-    report = report_run(scope, tools, builds, started, cases, timings)
+        local_cluster.verify_run(report, LOCAL_STORAGE_CASES, builds["antfly"][1])
     if inputs is not None:
         fixture, sources, driver = inputs
         report["sha256"]["python_sdk_source"] = _source_digest(sources)

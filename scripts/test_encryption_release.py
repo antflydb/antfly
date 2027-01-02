@@ -1911,6 +1911,7 @@ def test_release_requires_native_candidate_before_dispatch_and_audit(
         "omitted",
         "candidate",
         "cold-probe",
+        "overlong-restore",
         "unmounted",
         "replayed-fleet",
         "restored-cut",
@@ -1932,6 +1933,8 @@ def test_archived_release_rechecks_local_recovery_and_mounts(release, fault):
         ordinary[cases["lite"]]["binary_sha256"] = "a" * 64
     elif fault == "cold-probe":
         del ordinary[cases["lite"]]["lite"]["lite_restore"]["lite_probe_sha256"]
+    elif fault == "overlong-restore":
+        ordinary[cases["lite"]]["lite"]["rekey_to_verified_restore_seconds"] = 9000
     elif fault == "unmounted":
         del physical["volume_recovery"]
     elif fault == "replayed-fleet":

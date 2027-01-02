@@ -3156,7 +3156,10 @@ def test_local_storage_recovery_focus(tools, monkeypatch, focus, scenarios, part
         assert receipt == {"scenario": case}
         verified.append(case)
 
-    def reconcile(receipts, digest):
+    def reconcile(report, mapping, digest):
+        assert mapping == identifiers
+        assert report["started_at"] and report["finished_at"]
+        receipts = {mapping[k]: v for k, v in report["local_storage_recovery"].items()}
         assert receipts == {case: {"scenario": case} for case in scenarios}
         assert sorted(verified) == sorted(scenarios)
         reconciled.append(digest)
@@ -3164,7 +3167,7 @@ def test_local_storage_recovery_focus(tools, monkeypatch, focus, scenarios, part
     monkeypatch.setenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES", "1")
     monkeypatch.setattr(local.subprocess, "run", run)
     monkeypatch.setattr(local_cluster, "verify", verify)
-    monkeypatch.setattr(local_cluster, "verify_set", reconcile)
+    monkeypatch.setattr(local_cluster, "verify_run", reconcile)
     report = local.qualify_focused(
         tools[0], focus, selection=sorted(names) if partial else None
     )
@@ -9160,7 +9163,20 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         return package
 
     def focused(candidate, focus):
-        return process(candidate, focus) | _drill_envelope()
+        started = datetime.now(UTC)
+        result = process(candidate, focus) | _drill_envelope()
+        if focus == local.LOCAL_STORAGE_FOCUS:
+            result["started_at"] = started.isoformat()
+            elapsed = (
+                datetime.fromisoformat(result["finished_at"]) - started
+            ).total_seconds()
+            for row in result["local_storage_recovery"].values():
+                if "lite" in row:
+                    row["lite"].update(
+                        rekey_to_verified_archive_seconds=elapsed / 4,
+                        rekey_to_verified_restore_seconds=elapsed / 2,
+                    )
+        return result
 
     def enroll(candidate, pin):
         assert candidate == binary and pin == digest
