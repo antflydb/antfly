@@ -200,4 +200,19 @@ test "numeric folds keep the requested window and reject incompatible owners wit
     request.units = true;
     try equal(api.Merge.invalid, api.reduce(&request, &plan));
     try equal(initial, plan);
+
+    // A captured relation needs the entire domain. A numeric shard lane
+    // alone cannot select the keys-only page or count shortcut.
+    request.units = false;
+    request.relation = true;
+    try equal(api.Merge.page, api.reduce(&request, &plan));
+    try equal(api.Fold.captured, plan.fold);
+    try equal(api.Window{ .offset = 0, .limit = 6 }, plan.merge);
+    request.count_only = true;
+    try equal(api.Merge.page, api.reduce(&request, &plan));
+    try equal(0, plan.page.limit);
+    request.relation = false;
+    request.fuse = true;
+    try equal(api.Merge.fusion, api.reduce(&request, &plan));
+    try equal(api.Fold.fused, plan.fold);
 }

@@ -85,7 +85,9 @@ Build Summary: 36/36 steps succeeded
             for path in frozen:
                 self.assertEqual(path.resolve(), path)
                 path.write_text("old")
-                self.assertEqual((source / path.relative_to(overlay)).read_text(), "new")
+                self.assertEqual(
+                    (source / path.relative_to(overlay)).read_text(), "new"
+                )
 
     def phases(self, step, existing, mode="debug", linux_baseline=True):
         from unittest.mock import patch
@@ -113,7 +115,10 @@ Build Summary: 36/36 steps succeeded
     def test_private_edits_follow_consumers(self):
         owners = ["restore", "backup", "query", "sql"]
         for step, expected in [
-            ("api_kernel", ["cold", "edit-restore", "edit-backup", "edit-query", "edit-sql"]),
+            (
+                "api_kernel",
+                ["cold", "edit-restore", "edit-backup", "edit-query", "edit-sql"],
+            ),
             ("storage-adapter", ["cold", "edit-query", "edit-sql"]),
             ("distributed", ["cold", "edit-query", "edit-sql"]),
             ("serverless", ["cold"]),
@@ -128,12 +133,35 @@ Build Summary: 36/36 steps succeeded
         from unittest.mock import patch
 
         owners = ["restore", "backup", "query", "sql"]
-        with patch("platform.system", return_value="Darwin"), patch("platform.machine", return_value="arm64"):
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch("platform.machine", return_value="arm64"),
+        ):
             for step in ("api_kernel", "storage-adapter", "distributed"):
                 with self.subTest(step=step):
                     darwin = self.phases(step, owners, "fast", linux_baseline=False)
                     self.assertEqual(darwin[-1][0], "edit-sql")
                     self.assertEqual(self.phases(step, owners, "fast"), darwin[:-1])
+
+    def test_debug_cache_matrix_tracks_grammar_ownership(self):
+        from unittest.mock import patch
+
+        from check_query_owner_cache import operation_matrix
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="aarch64"),
+        ):
+            units, edits = operation_matrix(False)
+            self.assertNotIn("sql", units)
+            self.assertEqual(
+                edits["grammar"][1], {"api", "distributed", "storage", "embedded"}
+            )
+            self.assertFalse(edits["sql_compiler"][1])
+            units, edits = operation_matrix(True)
+            self.assertIn("sql", units)
+            self.assertEqual(edits["grammar"][1], {"sql", "embedded"})
+            self.assertEqual(edits["sql_compiler"][1], {"sql"})
 
     def test_candidate_only_uses_one_snapshot_and_no_baseline(self):
         from unittest.mock import patch

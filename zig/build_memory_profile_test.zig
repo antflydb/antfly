@@ -175,7 +175,7 @@ test "native SQL compiler keeps twenty percent over cold peaks in each stripped 
     try expectReservation(.darwin_debug, "antfly-sql-compiler", .debug, 1_146_028_032);
     try expectReservation(.linux_debug, "antfly-sql-compiler", .debug, 1_239_732_224);
     try expectReservation(.darwin_fast, "antfly-sql-compiler", .fast, 1_162_100_736);
-    try expectReservation(.linux_fast, "antfly-sql-compiler", .fast, 1_239_207_936);
+    try std.testing.expect(Remote.linux_fast.reservation("antfly-sql-compiler", .fast) == null);
     try std.testing.expect(Remote.linux_fast.reservation("antfly-sql-compiler", .debug) == null);
 }
 

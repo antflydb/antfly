@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -16,9 +15,23 @@
 
 """Copy-on-write source overlays and compiler-state parsing for cache checks."""
 
-from pathlib import Path
+import platform
 import re
 import shutil
+from pathlib import Path
+
+
+def shared_sql_compiler(optimize, linux_baseline=False):
+    # Assert the same production graph as sharedSqlCompiler, including the
+    # Linux Fast performance exception. Benchmark-only targets don't count.
+    system, arch = (
+        ("Linux", "x86_64")
+        if linux_baseline
+        else (platform.system(), platform.machine())
+    )
+    return ((system, arch) == ("Linux", "x86_64") and optimize == "debug") or (
+        (system, arch) == ("Darwin", "arm64") and optimize in ("debug", "fast")
+    )
 
 
 def link_children(source, destination):

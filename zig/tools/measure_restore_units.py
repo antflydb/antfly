@@ -19,13 +19,17 @@
 import argparse
 import json
 import os
-import platform
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from cache_overlay import compile_state, freeze_zig_sources, link_children
+from cache_overlay import (
+    compile_state,
+    freeze_zig_sources,
+    link_children,
+    shared_sql_compiler,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "scripts"))
@@ -64,14 +68,7 @@ PROFILES = {
 
 
 def profile_owners(step, optimize, linux_baseline=False):
-    # Assert the same production graph as sharedSqlCompiler, including the
-    # Linux Fast performance exception. Benchmark-only targets don't count.
-    system, arch = ("Linux", "x86_64") if linux_baseline else (platform.system(), platform.machine())
-    shared_sql = (
-        (system, arch) == ("Linux", "x86_64") and optimize == "debug"
-    ) or (
-        (system, arch) == ("Darwin", "arm64") and optimize in ("debug", "fast")
-    )
+    shared_sql = shared_sql_compiler(optimize, linux_baseline)
     return [name for name in PROFILES[step][2] if name != SQL or shared_sql]
 
 
@@ -121,9 +118,19 @@ def snapshot(root, ref):
     # copies. Refuse to mix versions of assets, submodules or generated data.
     freeze_zig_sources(ROOT, root)
     if ref:
-        changes = git(
-            "diff", "--relative", "--no-renames", "--name-only", "-z", ref, "--", "."
-        ) + new_sources()
+        changes = (
+            git(
+                "diff",
+                "--relative",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                ref,
+                "--",
+                ".",
+            )
+            + new_sources()
+        )
         for name in changes.decode().split("\0"):
             if not name or name.startswith("tools/") or name == "COMPILATION.md":
                 continue
@@ -170,7 +177,9 @@ def measure(root, args, label, report):
             ]
         )
     env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(cache))
-    for phase, changed, path in phases(root, args.optimize, args.unit, args.linux_baseline):
+    for phase, changed, path in phases(
+        root, args.optimize, args.unit, args.linux_baseline
+    ):
         if path:
             with (root / path).open("a") as f:
                 f.write(f"\n// Isolated change in {changed}.\n")
@@ -258,7 +267,9 @@ def main():
     ref = None
     if not args.candidate_only:
         ref = (
-            git("rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}")
+            git(
+                "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"
+            )
             .decode()
             .strip()
         )
