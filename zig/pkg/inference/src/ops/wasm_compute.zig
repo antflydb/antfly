@@ -35,6 +35,7 @@ const turboquant = @import("../runtime/kv/turboquant.zig");
 const model_runtime = @import("../execution/model_runtime.zig");
 const quant_matmul = @import("../graph/quant_matmul.zig");
 const web_profile = @import("../web/profile.zig");
+const gliner_boundary = @import("wasm_gliner_boundary.zig");
 const wasm_extern = if (build_options.enable_webgpu) @import("wasm_extern.zig") else struct {
     pub const GpuBufferId = u32;
     pub const invalid_buffer: GpuBufferId = 0;
@@ -685,6 +686,28 @@ fn fromBuf(buf: *WasmBuf) CT {
     return @ptrCast(buf);
 }
 
+/// A dense F32 tensor's host values, downloaded from the GPU first when
+/// only the GPU copy is current (the GLiNER boundary entries,
+/// `wasm_gliner_boundary.zig`).
+pub fn hostFloats(ct: CT) ![]const f32 {
+    const buf = toBuf(ct);
+    if (!isDenseF32(ct)) return error.InvalidBoundaryDeviceShape;
+    try buf.ensureHostData();
+    return buf.data[0..buf.len];
+}
+
+/// An integer tensor's values (`fromInt32Shape`).
+pub fn hostInts(ct: CT) ![]align(1) const i32 {
+    return toBuf(ct).i32_data orelse error.InvalidBoundaryDeviceShape;
+}
+
+/// Whether `ct` holds F32 values (not packed F16, BF16, quantized or integer
+/// storage).
+pub fn isDenseF32(ct: CT) bool {
+    const buf = toBuf(ct);
+    return buf.quant_type == null and buf.f16_data == null and buf.bf16_data == null and buf.i32_data == null;
+}
+
 fn resolveSoftmaxLastDim(buf: *WasmBuf, dim: u32) ?usize {
     if (dim != 0) return @intCast(dim);
     if (buf.shape) |shape| {
@@ -1098,6 +1121,16 @@ pub const WasmCompute = struct {
         const buf = WasmBuf.fromQuantizedGpuResident(self.allocator, qtype, n_elements);
         self.gpu_weights.putResident(buf, gpu_buf) catch @panic("OOM");
         self.weights.put(name, buf) catch @panic("OOM");
+    }
+
+    /// `values` as an owned one-dimensional F32 tensor.
+    pub fn ownedF32(self: *WasmCompute, values: []f32) !CT {
+        const buf = WasmBuf.fromSlice(self.allocator, values, true);
+        errdefer buf.deinit();
+        const shape = try self.allocator.alloc(i64, 1);
+        shape[0] = @intCast(values.len);
+        buf.setShapeOwned(shape);
+        return fromBuf(buf);
     }
 
     pub fn computeBackend(self: *WasmCompute) ComputeBackend {
@@ -6258,6 +6291,17 @@ pub const WasmCompute = struct {
         .sampleLastRow = sampleLastRowOp,
         .linearNoBiasArgmaxLastRow = linearNoBiasArgmaxLastRowOp,
         .linearNoBiasArgmaxLastRowTensor = linearNoBiasArgmaxLastRowTensorOp,
+        .boundaryUpload = &gliner_boundary.boundaryUploadOp,
+        .boundaryWeight = &gliner_boundary.boundaryWeightOp,
+        .boundaryActivation = &gliner_boundary.boundaryActivationOp,
+        .boundaryDownload = &gliner_boundary.boundaryDownloadOp,
+        .boundaryLinear = &gliner_boundary.boundaryLinearOp,
+        .boundaryQkv = &gliner_boundary.boundaryQkvOp,
+        .boundaryFusedFfn = &gliner_boundary.boundaryFusedFfnOp,
+        .boundaryFusedFfnAvailable = &gliner_boundary.boundaryFusedFfnAvailableOp,
+        .boundaryEmbedding = &gliner_boundary.boundaryEmbeddingOp,
+        .boundaryKernel = &gliner_boundary.boundaryKernelOp,
+        .relativeBoundaryAttention = &gliner_boundary.relativeBoundaryAttentionOp,
         .regions = .{
             .commands = .{
                 .beginFrame = beginFrameOp,
@@ -6332,6 +6376,7 @@ pub const WasmCompute = struct {
 
 test {
     _ = @import("wasm_compute_test.zig");
+    _ = gliner_boundary;
     _ = @import("wasm_integration_test.zig");
 }
 

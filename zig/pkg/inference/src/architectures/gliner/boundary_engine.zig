@@ -13,19 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native encoder and structural state routing for GLiNER2.5. This module is
-//! an internal inference building block; runtime advertisement remains gated
-//! independently until the complete task pipeline and backends are qualified.
+//! GLiNER2.5 encoder admission: route validation and the resource plan
+//! (`plan`) the planned boundary forward (`boundary_engine_device.zig`)
+//! checks before it encodes, and the host routing of encoder states computed
+//! elsewhere (`routeEncoded`, the PJRT program's).
 //! Model weights use the existing GLiNER loader convention: strip one leading
 //! "encoder." from encoder.embeddings.* and encoder.encoder.*, retaining all
 //! boundary_head.*, classifier.*, relation_scorer.*, and record_decoder.* keys.
 const std = @import("std");
 const boundary = @import("../../models/gliner_boundary.zig");
 const processor = @import("../../pipelines/gliner_boundary_processor.zig");
-const compute = @import("../../ops/ops.zig");
-const deberta = @import("../deberta.zig");
 const tiled_attention = @import("../../ops/deberta_tiled_attention.zig");
-const head = @import("boundary_head.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const Allocator = std.mem.Allocator;
 
@@ -103,22 +101,6 @@ pub const Result = struct {
         self.arena.deinit();
         self.allocator.destroy(self.arena);
         self.* = undefined;
-    }
-
-    /// Borrows only this result's storage; no processor arena is retained.
-    /// Classification-only batches have zero queries and skip the boundary
-    /// head while using classification_states and classification_mask.
-    pub fn asHeadInput(self: *const Result, control: ?Control) head.Input {
-        return .{
-            .batch = self.batch,
-            .text_length = self.text_length,
-            .queries = self.queries,
-            .text_states = self.text_states,
-            .query_states = self.query_states,
-            .text_lengths = self.text_lengths,
-            .query_mask = self.query_mask,
-            .control = control,
-        };
     }
 };
 
@@ -350,69 +332,8 @@ pub fn plan(config: *const boundary.Config, prepared: *const processor.PreparedB
     return .{ .batch = b, .hidden_elements = hidden_elements, .relation_width = relation_width, .relation_query_dim = relation_dim, .routed_bytes = routed_bytes, .attention_work_items = attention_work_items, .attention_scratch_bytes = attention_workspace.scratch_bytes };
 }
 
-const CombinedControl = struct {
-    first: ?Control,
-    second: ?Control,
-
-    fn checkBoth(raw: ?*anyopaque) !void {
-        const self: *const CombinedControl = @ptrCast(@alignCast(raw.?));
-        try check(self.first);
-        try check(self.second);
-    }
-
-    fn view(self: *CombinedControl) Control {
-        // Preserve native interruption/progress capabilities while adding both
-        // sources' cancellation and deadline checks to every encoder boundary.
-        var result = self.second orelse self.first orelse Control{};
-        if (result.hard_cancellation == null) if (self.first) |first| {
-            result.hard_cancellation = first.hard_cancellation;
-        };
-        return result.withCheckpoint(self, checkBoth);
-    }
-};
-
-/// Executes the existing DeBERTa kernels and routes the complete mixed batch.
-/// The caller owns beginRequest/endRequest and backend workspace admission.
-/// All returned states are owned; the full subword tensor is released here.
-pub fn encodeNative(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const boundary.Config, prepared: *const processor.PreparedBatch, options: Options) !Result {
-    // The host encoder contract is also implemented by WasmCompute. Device
-    // admission/qualification remains the responsibility of the caller.
-    if (cb.kind() != .native and cb.kind() != .wasm) return error.UnsupportedGlinerBoundaryBackend;
-    if (config.encoder.family != .deberta and cb.kind() != .wasm) return error.UnsupportedGlinerBoundaryEncoder;
-    try cb.checkExecutionControl();
-    const checked = try plan(config, prepared, options);
-    if (options.scope) |scope| scope.enter(scope.ptr);
-    defer if (options.scope) |scope| scope.leave(scope.ptr);
-    var combined = CombinedControl{ .first = cb.execution_control, .second = options.control };
-    var request_backend = cb.*;
-    request_backend.execution_control = combined.view();
-    const states = if (config.encoder.family == .deberta)
-        try deberta.forward(&request_backend, allocator, config.encoder.toDeberta(), prepared.input_ids, prepared.attention_mask, checked.batch, prepared.sequence_length)
-    else blk: {
-        const e = config.encoder;
-        const modern = @import("../modern_bert.zig");
-        const cfg: modern.Config = .{ .vocab_size = e.vocab_size, .hidden_size = e.hidden_size, .num_hidden_layers = e.num_hidden_layers, .num_attention_heads = e.num_attention_heads, .intermediate_size = e.intermediate_size, .max_position_embeddings = e.max_position_embeddings, .global_rope_theta = e.global_rope_theta, .local_rope_theta = e.local_rope_theta, .global_attn_every_n_layers = e.global_attn_every_n_layers, .local_attention_window = e.local_attention_window, .layer_norm_eps = e.layer_norm_eps, .rope_interleaved = false, .checkpoint_layout = .huggingface_fused_qkv_no_bias };
-        const hidden = try modern.forwardCT(&request_backend, allocator, cfg, prepared.input_ids, prepared.attention_mask, checked.batch, prepared.sequence_length);
-        defer request_backend.free(hidden);
-        if (config.neck == .none) break :blk try request_backend.toFloat32(hidden, allocator);
-        const w = try request_backend.getWeight(boundary.neck_prefix ++ ".weight");
-        defer request_backend.free(w);
-        const b = try request_backend.getWeight(boundary.neck_prefix ++ ".bias");
-        defer request_backend.free(b);
-        const mapped = try request_backend.linear(hidden, w, b, prepared.input_ids.len, e.hidden_size, e.hidden_size);
-        defer request_backend.free(mapped);
-        break :blk try request_backend.toFloat32(mapped, allocator);
-    };
-    defer allocator.free(states);
-    var result = try routePlanned(allocator, config, prepared, states, checked, .{ .limits = options.limits, .control = request_backend.execution_control });
-    errdefer result.deinit();
-    try request_backend.checkExecutionControl();
-    return result;
-}
-
-/// Routes externally captured encoder states with the same strict contract.
-/// This makes first-subtoken gathers and mixed-task ordering independently
-/// testable before comparing encoder kernels and the complete task pipeline.
+/// Routes encoder states computed elsewhere (the PJRT program's) with the
+/// same strict contract.
 pub fn routeEncoded(allocator: Allocator, config: *const boundary.Config, prepared: *const processor.PreparedBatch, states: []const f32, options: Options) !Result {
     const checked = try plan(config, prepared, options);
     return routePlanned(allocator, config, prepared, states, checked, options);
@@ -582,6 +503,12 @@ pub const TestBatch = struct {
         };
     }
 
+    fn states() [48]f32 {
+        var result: [48]f32 = undefined;
+        for (&result, 0..) |*value, i| value.* = @floatFromInt(i + 1);
+        return result;
+    }
+
     pub fn config() boundary.Config {
         return .{
             .version = boundary.config_version,
@@ -591,12 +518,6 @@ pub const TestBatch = struct {
             .head = .{ .directional_relation_states = true },
             .encoder = .{ .hidden_size = 2, .intermediate_size = 4, .num_hidden_layers = 1, .num_attention_heads = 1, .vocab_size = 100, .max_position_embeddings = 512, .position_buckets = 256, .layer_norm_eps = 1e-7, .hidden_dropout_prob = 0, .attention_probs_dropout_prob = 0, .pad_token_id = 0 },
         };
-    }
-
-    fn states() [48]f32 {
-        var result: [48]f32 = undefined;
-        for (&result, 0..) |*value, i| value.* = @floatFromInt(i + 1);
-        return result;
     }
 };
 
@@ -619,7 +540,6 @@ test "gliner boundary engine mixed structural routing preserves masks roles and 
     try std.testing.expectEqualSlices(bool, &.{ true, false }, result.relation_mask);
     try std.testing.expectEqualDeep(@as(?RelationRoute, .{ .group_index = 1, .schema_index = 0, .head_query_id = 1, .tail_query_id = 2 }), result.relation_routes[0]);
     try std.testing.expectEqual(@as(?RelationRoute, null), result.relation_routes[1]);
-    try std.testing.expectEqualSlices(f32, result.text_states, result.asHeadInput(null).text_states);
     // Results own every numeric route and mask independently of preparation.
     fixture.word_mask[0] = false;
     fixture.query_groups[0] = 2;
@@ -635,12 +555,10 @@ test "gliner boundary engine mixed structural routing preserves masks roles and 
 
 test "gliner boundary engine admission rejects malformed routes and distinct body token budgets" {
     try built_architectures.skipUnless(.gliner);
-    const a = std.testing.allocator;
     var fixture = TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
     const config = TestBatch.config();
-    var states = TestBatch.states();
     _ = try plan(&config, &prepared, .{}); // max_len1 admits one body word + prefix.
     try std.testing.expectError(error.ResourceLimitExceeded, plan(&config, &prepared, .{ .limits = .{ .max_sequence_tokens = 11 } }));
     try std.testing.expectError(error.ResourceLimitExceeded, plan(&config, &prepared, .{ .limits = .{ .max_text_words = 1 } }));
@@ -668,9 +586,10 @@ test "gliner boundary engine admission rejects malformed routes and distinct bod
     fixture.query_mask[5] = true;
     try std.testing.expectError(error.InvalidBoundaryRouting, plan(&config, &prepared, .{}));
     fixture.query_mask[5] = false;
-    try std.testing.expectError(error.InvalidInputShape, routeEncoded(a, &config, &prepared, states[0..1], .{}));
+    var states = TestBatch.states();
+    try std.testing.expectError(error.InvalidInputShape, routeEncoded(std.testing.allocator, &config, &prepared, states[0..1], .{}));
     states[0] = std.math.nan(f32);
-    try std.testing.expectError(error.NonFiniteBoundaryScore, routeEncoded(a, &config, &prepared, &states, .{}));
+    try std.testing.expectError(error.NonFiniteBoundaryScore, routeEncoded(std.testing.allocator, &config, &prepared, &states, .{}));
     const Cancel = struct {
         fn call(_: ?*anyopaque) !void {
             return error.Cancelled;
@@ -695,69 +614,7 @@ test "gliner boundary engine routed states clean up every allocation failure" {
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &config, &prepared, &states });
 }
 
-test "gliner boundary engine eager encoder host allocation cleanup on padded batch" {
-    try built_architectures.skipUnless(.gliner);
-    const native = @import("../../ops/native_compute.zig");
-    const Tensor = @import("../../backends/tensor.zig").Tensor;
-    const a = std.testing.allocator;
-    var fixture = TestBatch{};
-    var prepared = fixture.prepared();
-    defer prepared.deinit();
-    const config = TestBatch.config();
-    var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer store.deinitOwned();
-    const definitions = [_]struct { name: []const u8, shape: []const i64 }{
-        .{ .name = "embeddings.word_embeddings.weight", .shape = &.{ 100, 2 } },
-        .{ .name = "embeddings.LayerNorm.weight", .shape = &.{2} },
-        .{ .name = "embeddings.LayerNorm.bias", .shape = &.{2} },
-        .{ .name = "encoder.rel_embeddings.weight", .shape = &.{ 512, 2 } },
-        .{ .name = "encoder.LayerNorm.weight", .shape = &.{2} },
-        .{ .name = "encoder.LayerNorm.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.attention.self.query_proj.weight", .shape = &.{ 2, 2 } },
-        .{ .name = "encoder.layer.0.attention.self.query_proj.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.attention.self.key_proj.weight", .shape = &.{ 2, 2 } },
-        .{ .name = "encoder.layer.0.attention.self.key_proj.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.attention.self.value_proj.weight", .shape = &.{ 2, 2 } },
-        .{ .name = "encoder.layer.0.attention.self.value_proj.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.attention.output.dense.weight", .shape = &.{ 2, 2 } },
-        .{ .name = "encoder.layer.0.attention.output.dense.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.attention.output.LayerNorm.weight", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.attention.output.LayerNorm.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.intermediate.dense.weight", .shape = &.{ 4, 2 } },
-        .{ .name = "encoder.layer.0.intermediate.dense.bias", .shape = &.{4} },
-        .{ .name = "encoder.layer.0.output.dense.weight", .shape = &.{ 2, 4 } },
-        .{ .name = "encoder.layer.0.output.dense.bias", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.output.LayerNorm.weight", .shape = &.{2} },
-        .{ .name = "encoder.layer.0.output.LayerNorm.bias", .shape = &.{2} },
-    };
-    for (definitions) |definition| {
-        const name = try a.dupe(u8, definition.name);
-        errdefer a.free(name);
-        var count: usize = 1;
-        for (definition.shape) |dimension| count *= @intCast(dimension);
-        const values = try a.alloc(f32, count);
-        defer a.free(values);
-        @memset(values, if (std.mem.endsWith(u8, name, "LayerNorm.weight")) 1 else 0);
-        var tensor = try Tensor.initFloat32(a, name, definition.shape, values);
-        errdefer tensor.deinit();
-        try store.resident_weights.put(a, name, .{ .tensor = tensor });
-    }
-    var backend = native.NativeCompute.init(a, &store, null);
-    defer backend.deinit();
-    const cb = backend.computeBackend();
-    const Check = struct {
-        fn run(allocator: Allocator, backend_: *const compute.ComputeBackend, config_: *const boundary.Config, prepared_: *const processor.PreparedBatch) !void {
-            var result = try encodeNative(backend_, allocator, config_, prepared_, .{});
-            defer result.deinit();
-            for (result.text_states) |value| try std.testing.expectEqual(@as(f32, 0), value);
-        }
-    };
-    // Backend tensors use their stable allocator; inject each architecture/
-    // routing host failure, including the padding-mask and relative-ID paths.
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ &cb, &config, &prepared });
-}
-
-test "gliner boundary engine Python parity pinned small checkpoint CPU encoder and routing" {
+test "gliner boundary engine Python parity pinned small checkpoint planned native encoder and routing" {
     try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const fixtures = @import("boundary_parity_test.zig");
@@ -834,27 +691,18 @@ test "gliner boundary engine Python parity pinned small checkpoint CPU encoder a
             try std.testing.expectEqual(std.mem.readInt(i64, ids.data[i * 8 ..][0..8], .little), id);
             try std.testing.expectEqual(std.mem.readInt(i64, attention.data[i * 8 ..][0..8], .little), mask);
         }
-        const Probe = struct {
-            calls: usize = 0,
-            fn check(raw: ?*anyopaque) !void {
-                const self: *@This() = @ptrCast(@alignCast(raw.?));
-                self.calls += 1;
-            }
-        };
-        var probe = Probe{};
-        // An explicit request control forces cooperative tiled attention even
-        // at these short lengths, using the real learned relative projections.
-        var result = try encodeNative(&cb, a, &config, &prepared, .{ .control = .{ .ptr = &probe, .check_fn = Probe.check } });
+        var plans = @import("../../plan/root.zig").Cache.init(a, .{});
+        defer plans.deinit();
+        var result = try @import("boundary_engine_device.zig").encodeRouted(&cb, a, &config, &prepared, .{ .backend = .native }, &plans);
         defer result.deinit();
-        try std.testing.expect(probe.calls > config.encoder.num_hidden_layers);
-        try fixtures.expectFloats(try reference.floats("encoded.text"), result.text_states, 5e-4, 5e-5);
-        try fixtures.expectFloats(try reference.floats("encoded.query"), result.query_states, 5e-4, 5e-5);
+        try fixtures.expectFloats(try reference.floats("encoded.text"), result.text, 5e-4, 5e-5);
+        try fixtures.expectFloats(try reference.floats("encoded.query"), result.queries, 5e-4, 5e-5);
         const expected_text_mask = try reference.booleans(a, "encoded.text_mask");
         defer a.free(expected_text_mask);
         const expected_query_mask = try reference.booleans(a, "encoded.query_mask");
         defer a.free(expected_query_mask);
-        try std.testing.expectEqualSlices(bool, expected_text_mask, result.text_mask);
-        try std.testing.expectEqualSlices(bool, expected_query_mask, result.query_mask);
+        try std.testing.expectEqualSlices(bool, expected_text_mask, prepared.text_word_mask);
+        try std.testing.expectEqualSlices(bool, expected_query_mask, prepared.query_marker_mask);
     }
 }
 

@@ -512,18 +512,8 @@ fn mergeAll(allocator: Allocator, result_allocator: Allocator, document: documen
     return output;
 }
 
-pub fn executeNative(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, item: *const wire.Item, supplied: Options) !Result {
-    if (cb.kind() != .native) return error.UnsupportedGlinerBoundaryBackend;
-    return execute(cb, allocator, config, tokenizer, item, supplied);
-}
-
-pub fn executeBrowser(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, item: *const wire.Item, supplied: Options) !Result {
-    if (cb.kind() != .wasm) return error.UnsupportedGlinerBoundaryBackend;
-    return execute(cb, allocator, config, tokenizer, item, supplied);
-}
-
 pub fn executeDevice(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, item: *const wire.Item, supplied: Options) !Result {
-    if ((cb.kind() != .metal and cb.kind() != .cuda)) return error.UnsupportedGlinerBoundaryBackend;
+    if (cb.kind() != .native and cb.kind() != .wasm and cb.kind() != .metal and cb.kind() != .cuda) return error.UnsupportedGlinerBoundaryBackend;
     if (cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
     return execute(cb, allocator, config, tokenizer, item, supplied);
 }
@@ -604,7 +594,7 @@ fn prepareDocument(backend: compute.BackendKind, allocator: Allocator, config: *
     const process_options = qualification.windowProcessor(item, options.processor, planning, qualification.sequenceLimit(config, @min(options.engine.limits.max_sequence_tokens, options.engine.limits.max_batch_tokens, options.processor.max_batch_tokens)), options.control);
     var engine_options = options.engine;
     engine_options.control = options.control;
-    var device_options = device_request.Options{ .backend = backend, .precision = options.identity.precision, .execution_policy = options.metal_execution_policy, .limits = options.device, .pipeline = options.pipeline, .plan_cache = options.plan_cache };
+    var device_options = device_request.Options{ .backend = backend, .precision = options.identity.precision, .execution_policy = options.metal_execution_policy, .limits = options.device, .pipeline = options.pipeline, .plan_cache = options.plan_cache, .encoder_scope = options.engine.scope };
     // The service encoder policy is shared by both execution backends.
     device_options.limits.encoder = options.engine.limits;
     device_options.pipeline.max_output_values = options.limits.merge.max_input_candidates;
@@ -828,7 +818,7 @@ fn prepareTokenizedWindows(allocator: Allocator, tokenizer: Tokenizer, item: *co
 fn prepareWindowGroup(backend: compute.BackendKind, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, item: *const wire.Item, planned: *const PreparedDocument, start: usize, maximum: usize) !processor.PreparedBatch {
     _ = tokenizer;
     var count = @min(maximum, planned.options.processor.max_batch_items, planned.engine_options.limits.max_batch, planned.options.pipeline.head_limits.max_batch, planned.options.pipeline.task_limits.math.max_batch);
-    if (backend == .native or backend == .metal or backend == .cuda) count = @min(count, planned.options.device.head.max_batch);
+    if (backend == .native or backend == .wasm or backend == .metal or backend == .cuda) count = @min(count, planned.options.device.head.max_batch);
     if (count == 0) return error.ResourceLimitExceeded;
     while (true) {
         try check(planned.options);
@@ -843,8 +833,7 @@ fn prepareWindowGroup(backend: compute.BackendKind, allocator: Allocator, config
             return err;
         };
         const admitted = switch (backend) {
-            .wasm => checkNativeGroup(config, &prepared, planned.engine_options, planned.options.pipeline.head_limits),
-            .native, .metal, .cuda => checkDeviceGroup(allocator, config, &prepared, item, planned.device_options),
+            .native, .wasm, .metal, .cuda => checkDeviceGroup(allocator, config, &prepared, item, planned.device_options),
             else => error.UnsupportedGlinerBoundaryBackend,
         };
         admitted catch |err| {
@@ -857,11 +846,6 @@ fn prepareWindowGroup(backend: compute.BackendKind, allocator: Allocator, config
         };
         return prepared;
     }
-}
-
-fn checkNativeGroup(config: *const model.Config, prepared: *const processor.PreparedBatch, options: engine.Options, head_limits: head.Limits) !void {
-    _ = try engine.plan(config, prepared, options);
-    if (prepared.query_width != 0) _ = try head.planShape(config, .{ .batch = prepared.samples.len, .text_length = prepared.word_width, .queries = prepared.query_width }, head_limits);
 }
 
 fn checkDeviceGroup(allocator: Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, item: *const wire.Item, options: device_request.Options) !void {
@@ -961,21 +945,11 @@ fn encodeGroup(
     schemas: anytype,
     output_allocator: Allocator,
     pipeline_options: pipeline.Options,
-    control: ?Control,
-    head_limits: head.Limits,
     compiled_session: ?@import("../backends/session.zig").Session,
 ) !pipeline.WindowResult {
     if (compiled_session) |session| return @import("../pipelines/gliner_boundary_program.zig").runWindows(session, allocator, output_allocator, config, prepared, schemas, pipeline_options, engine_options);
     return switch (cb.kind()) {
-        .wasm => native: {
-            var encoded = try engine.encodeNative(cb, allocator, config, prepared, engine_options);
-            defer encoded.deinit();
-            var headed: ?head.Result = if (prepared.query_width > 0) try head.forwardNative(cb, allocator, config, encoded.asHeadInput(control), head_limits) else null;
-            defer if (headed) |*value| value.deinit();
-            var scorer = pipeline.scoring.NativeContext{ .cb = cb, .config = config, .prepared = prepared, .core = .{ .text_states = encoded.text_states, .query_states = encoded.query_states, .classification_states = encoded.classification_states, .text_lengths = encoded.text_lengths }, .scores = if (headed) |*value| value else null };
-            break :native try pipeline.runScoredWindows(output_allocator, config, prepared, schemas, if (headed) |*value| pipeline.scoring.CandidateScoreView.fromNative(value) else null, scorer.scorer(), pipeline_options, &.{});
-        },
-        .native, .metal, .cuda => (try device_request.runWindowsWithOutputAllocator(cb, allocator, output_allocator, config, prepared, schemas, device_options)).outputs,
+        .native, .wasm, .metal, .cuda => (try device_request.runWindowsWithOutputAllocator(cb, allocator, output_allocator, config, prepared, schemas, device_options)).outputs,
         else => return error.UnsupportedGlinerBoundaryBackend,
     };
 }
@@ -1056,7 +1030,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
                 attempt_usage.attention > options.limits.max_total_attention_work.? - attention) return error.LongDocumentWorkLimitExceeded;
             encoded_tokens += attempt_usage.tokens;
             attention += attempt_usage.attention;
-            if (encodeGroup(cb, allocator, config, &prepared, engine_options, device_options, schemas, budget.allocator(), pipeline_options, options.control, options.pipeline.head_limits, options.compiled_session)) |value| {
+            if (encodeGroup(cb, allocator, config, &prepared, engine_options, device_options, schemas, budget.allocator(), pipeline_options, options.compiled_session)) |value| {
                 break :attempt value;
             } else |err| {
                 const classified = evidenceAllocationError(terminal, err);
