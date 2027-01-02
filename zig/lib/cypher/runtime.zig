@@ -2190,8 +2190,7 @@ const Engine = struct {
     // reducer's first contribution or collection order.
     const DistinctMembership = struct {
         arena: std.heap.ArenaAllocator,
-        values: std.ArrayList(v.Value) = .empty,
-        index: value_work.Index = .{},
+        values: value_work.DistinctValues = .empty,
         retain_payload: bool = true,
         bytes: ?*v.BytePool = null,
         last_token: ?usize = null,
@@ -2211,17 +2210,11 @@ const Engine = struct {
             if (engine.distinct_input_token) |token| if (self.last_token == token) return self.last_ordinal;
             const info = try engine.values.info(value);
             const hash = info.hash;
-            var candidate = self.index.head(hash);
-            while (candidate) |position| {
-                const link = self.index.links.items[position];
-                if (try engine.values.eql(self.values.items[link.index], value)) return self.remember(engine, link.index, false);
-                candidate = link.next;
-            }
+            if (try self.values.find(&engine.values, hash, value)) |position| return self.remember(engine, position, false);
             const a = self.arena.allocator();
             const owned = if (engine.read_only and engine.immutableOwner(value) != null) value else try v.cloneMembership(value, a, engine.scratch_allocator, &self.bytes, self.retain_payload);
-            const position = self.values.items.len;
-            try self.index.insert(a, hash, position);
-            try self.values.append(a, owned);
+            const position = self.values.items().len;
+            try self.values.append(a, hash, owned);
             return self.remember(engine, position, true);
         }
     };
@@ -2562,9 +2555,8 @@ const Engine = struct {
         released: bool = false,
         arena: std.heap.ArenaAllocator,
         distinct_arena: std.heap.ArenaAllocator,
-        distinct_values: std.ArrayList(v.Value) = .empty,
+        distinct_values: value_work.DistinctValues = .empty,
         distinct_bytes: ?*v.BytePool = null,
-        distinct_index: value_work.Index = .{},
         distinct_support: ?*Statistic.SupportSet = null,
         integer_domain: ?*@import("range_set.zig").Set = null,
         list_domain: ?*const ListCountFacts = null,
@@ -2781,12 +2773,12 @@ const Engine = struct {
                 set.* = .{};
                 // A previous anchor may have used ordinary enumeration. Import
                 // its integral keys without counting those values twice.
-                try Engine.chargeWork(engine, if (self.cohort) |cohort| cohort.membership.values.items.len else self.distinct_values.items.len);
+                try Engine.chargeWork(engine, if (self.cohort) |cohort| cohort.membership.values.items().len else self.distinct_values.items().len);
                 if (self.cohort) |cohort| {
-                    for (cohort.membership.values.items, 0..) |value, ordinal| if (self.consumedOrdinal(ordinal)) {
+                    for (cohort.membership.values.items(), 0..) |value, ordinal| if (self.consumedOrdinal(ordinal)) {
                         if (supportInteger(value)) |integer| _ = try set.insert(a, integer);
                     };
-                } else for (self.distinct_values.items) |value| if (supportInteger(value)) |integer| {
+                } else for (self.distinct_values.items()) |value| if (supportInteger(value)) |integer| {
                     _ = try set.insert(a, integer);
                 };
                 self.distinct_support = set;
@@ -2804,7 +2796,7 @@ const Engine = struct {
             }
             var scratch = std.heap.ArenaAllocator.init(engine.scratch_allocator);
             defer scratch.deinit();
-            const values = if (self.cohort) |cohort| cohort.membership.values.items else self.distinct_values.items;
+            const values = if (self.cohort) |cohort| cohort.membership.values.items() else self.distinct_values.items();
             for (values, 0..) |value, ordinal| {
                 try engine.state();
                 if (self.cohort != null and !self.consumedOrdinal(ordinal)) continue;
@@ -2989,7 +2981,7 @@ const Engine = struct {
         fn addIntegerListSum(self: *StreamingAggregate, engine: *Engine, facts: *ListCountFacts, weight: Count) anyerror!void {
             if (self.function.distinct) {
                 if (self.list_domain == facts or self.list_domains.contains(facts)) return;
-                if (self.list_domain == null and self.count == 0 and self.distinct_values.items.len == 0 and self.distinct_support == null and self.list_domains.count() == 0 and self.sum == .integer) {
+                if (self.list_domain == null and self.count == 0 and self.distinct_values.items().len == 0 and self.distinct_support == null and self.list_domains.count() == 0 and self.sum == .integer) {
                     try self.addIntegerSummary(engine, facts.distinct_integer_sum.?, Count.one, @intCast(facts.distinct.?.len));
                     self.list_domain = facts;
                     return;
@@ -3065,7 +3057,7 @@ const Engine = struct {
                     const membership = cohort.membership;
                     const ordinal = try membership.ordinal(engine, value);
                     if (!try self.consumeOrdinal(ordinal)) return;
-                    distinct_owned = membership.values.items[ordinal];
+                    distinct_owned = membership.values.items()[ordinal];
                     // Equality canonicalizes numeric representations. A consumer
                     // activated later must keep its own first representation.
                     if (std.ascii.eqlIgnoreCase(self.function.name, "collect") and self.function.collect_suffix == 0 and !self.function.collect_summary) {
@@ -3093,16 +3085,10 @@ const Engine = struct {
                 } else {
                     const info = if (engine.immutableOwner(value)) |owner| try owner.work.info(value) else try engine.values.info(value);
                     const hash = info.hash;
-                    var candidate = self.distinct_index.head(hash);
-                    while (candidate) |position| {
-                        const link = self.distinct_index.links.items[position];
-                        if (try engine.values.eql(self.distinct_values.items[link.index], value)) return;
-                        candidate = link.next;
-                    }
+                    if (try self.distinct_values.find(&engine.values, hash, value) != null) return;
                     const retained = self.distinct_arena.allocator();
                     const owned = if (engine.read_only and engine.immutableOwner(value) != null) value else try v.cloneMembership(value, retained, engine.scratch_allocator, &self.distinct_bytes, std.ascii.eqlIgnoreCase(self.function.name, "collect") and self.function.collect_suffix == 0 and !self.function.collect_summary);
-                    try self.distinct_index.insert(retained, hash, self.distinct_values.items.len);
-                    try self.distinct_values.append(retained, owned);
+                    try self.distinct_values.append(retained, hash, owned);
                 }
             }
             const weight = if (self.function.distinct or std.ascii.eqlIgnoreCase(self.function.name, "min") or std.ascii.eqlIgnoreCase(self.function.name, "max")) Count.one else multiplicity;
@@ -3218,7 +3204,7 @@ const Engine = struct {
             const remaining = if (self.function.collect_limit) |limit| limit - self.collected.items.len else std.math.maxInt(usize);
             const copies = if (self.function.collect_limit != null) std.math.cast(usize, weight.cap(remaining)).? else std.math.cast(usize, weight.exact() orelse return error.CypherStateBudgetExceeded) orelse return error.CypherStateBudgetExceeded;
             if (copies != 0) {
-                const owned = if (self.function.distinct and self.function.collect_suffix == 0 and !self.function.collect_summary) distinct_owned orelse self.distinct_values.items[self.distinct_values.items.len - 1] else try engine.cloneAggregateScoped(value, retained);
+                const owned = if (self.function.distinct and self.function.collect_suffix == 0 and !self.function.collect_summary) distinct_owned orelse self.distinct_values.items()[self.distinct_values.items().len - 1] else try engine.cloneAggregateScoped(value, retained);
                 try Engine.chargeWork(engine, copies);
                 try self.collected.ensureUnusedCapacity(retained, copies);
                 for (0..copies) |_| self.collected.appendAssumeCapacity(owned);
@@ -4880,11 +4866,11 @@ const Engine = struct {
             const keys = if (state_value.list_domain) |facts| facts.distinct.? else if (state_value.cohort) |cohort| blk: {
                 // Symbolic members contribute to count without consuming
                 // cohort ordinals, so length equality alone is insufficient.
-                if (state_value.integer_domain == null and cohort.membership.values.items.len == state_value.count) break :blk cohort.membership.values.items;
+                if (state_value.integer_domain == null and cohort.membership.values.items().len == state_value.count) break :blk try cohort.membership.values.snapshot(self.a);
                 var kept: std.ArrayList(v.Value) = .empty;
-                for (cohort.membership.values.items, 0..) |value, ordinal| if (state_value.consumedOrdinal(ordinal)) try kept.append(self.a, value);
+                for (cohort.membership.values.items(), 0..) |value, ordinal| if (state_value.consumedOrdinal(ordinal)) try kept.append(self.a, value);
                 break :blk kept.items;
-            } else state_value.distinct_values.items;
+            } else try state_value.distinct_values.snapshot(self.a);
             // Arithmetic cardinality-only proofs do not own an enumerable set.
             if (state_value.integer_domain == null and keys.len != state_value.count) return error.CypherAxisMemoDeclined;
             members = .{ .list = keys };
@@ -18946,7 +18932,7 @@ test "shared DISTINCT membership keeps independent consumer ordinals and numeric
     try counter.add(&engine, &.{.{ .name = "x", .value = .{ .integer = 2 } }});
     try collector.add(&engine, &.{.{ .name = "x", .value = .{ .integer = 1 } }});
     try std.testing.expectEqual(@as(i64, 2), counter.result().integer);
-    try std.testing.expectEqual(@as(usize, 2), membership.values.items.len);
+    try std.testing.expectEqual(@as(usize, 2), membership.values.items().len);
     try std.testing.expectEqual(@as(usize, 2), collector.result().list.len);
     try std.testing.expect(collector.result().list[0] == .number);
     try std.testing.expectEqual(@as(i64, 2), collector.result().list[1].integer);

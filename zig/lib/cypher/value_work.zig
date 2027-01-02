@@ -605,6 +605,100 @@ pub const Index = struct {
     }
 };
 
+/// Insertion order supplies the ordinal shared by DISTINCT consumers. Most
+/// grouped reductions see only one key per group. Build the hash index only
+/// when a second key is retained, using the same arena as the values.
+pub const DistinctValues = union(enum) {
+    empty,
+    single: struct { hash: u64, value: v.Value },
+    indexed: *Indexed,
+
+    const Indexed = struct {
+        values: std.ArrayList(v.Value) = .empty,
+        index: Index = .{},
+
+        fn append(self: *Indexed, a: A, hash: u64, value: v.Value) !void {
+            try self.values.ensureUnusedCapacity(a, 1);
+            try self.index.insert(a, hash, self.values.items.len);
+            self.values.appendAssumeCapacity(value);
+        }
+    };
+
+    pub fn items(self: *const DistinctValues) []const v.Value {
+        return switch (self.*) {
+            .empty => &.{},
+            .single => |*first| (&first.value)[0..1],
+            .indexed => |set| set.values.items,
+        };
+    }
+
+    /// Axis snapshots can outlive the aggregate's address. Only the inline
+    /// slot needs to be moved into the enclosing query's arena.
+    pub fn snapshot(self: *const DistinctValues, a: A) ![]const v.Value {
+        const values = self.items();
+        return if (self.* == .single) try a.dupe(v.Value, values) else values;
+    }
+
+    pub fn find(self: *const DistinctValues, work: *Work, hash: u64, value: v.Value) !?usize {
+        switch (self.*) {
+            .empty => return null,
+            .single => |first| {
+                if (first.hash == hash and try work.eql(first.value, value)) return 0;
+            },
+            .indexed => |set| {
+                var candidate = set.index.head(hash);
+                while (candidate) |position| {
+                    const link = set.index.links.items[position];
+                    if (try work.eql(set.values.items[link.index], value)) return link.index;
+                    candidate = link.next;
+                }
+            },
+        }
+        return null;
+    }
+
+    /// The caller retains a stable representation only after a lookup miss.
+    pub fn append(self: *DistinctValues, a: A, hash: u64, value: v.Value) !void {
+        switch (self.*) {
+            .empty => self.* = .{ .single = .{ .hash = hash, .value = value } },
+            .single => |first| {
+                const set = try a.create(Indexed);
+                set.* = .{};
+                try set.append(a, first.hash, first.value);
+                try set.append(a, hash, value);
+                self.* = .{ .indexed = set };
+            },
+            .indexed => |set| try set.append(a, hash, value),
+        }
+    }
+};
+
+test "DISTINCT singleton promotion preserves snapshots and collision ordinals" {
+    const Noop = struct {
+        fn charge(_: *anyopaque, _: usize) !void {}
+    };
+    var state: u8 = 0;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var work: Work = .{ .a = a, .ptr = &state, .charge = Noop.charge };
+    var set: DistinctValues = .empty;
+    const hash = 42;
+    try set.append(std.testing.failing_allocator, hash, .{ .integer = 11 });
+    try std.testing.expectEqual(@as(?usize, 0), try set.find(&work, hash, .{ .number = 11 }));
+    try std.testing.expectEqual(@as(?usize, null), try set.find(&work, hash, .{ .integer = 12 }));
+    const saved = try set.snapshot(a);
+    try std.testing.expectError(error.OutOfMemory, set.append(std.testing.failing_allocator, hash, .{ .integer = 12 }));
+    try std.testing.expect(set == .single);
+    try set.append(a, hash, .{ .integer = 12 });
+    try set.append(a, hash + 1, .{ .integer = 13 });
+    try std.testing.expectEqual(@as(i64, 11), saved[0].integer);
+    try std.testing.expectEqual(@as(?usize, 0), try set.find(&work, hash, .{ .number = 11 }));
+    try std.testing.expectEqual(@as(?usize, 1), try set.find(&work, hash, .{ .integer = 12 }));
+    try std.testing.expectEqual(@as(?usize, 2), try set.find(&work, hash + 1, .{ .integer = 13 }));
+    try std.testing.expectEqual(@as(?usize, null), try set.find(&work, hash, .{ .integer = 14 }));
+}
+
 test "binding identity preserves nested numeric representations independently of Cypher equality" {
     const Noop = struct {
         fn charge(_: *anyopaque, _: usize) !void {}
