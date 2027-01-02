@@ -59,3 +59,19 @@ test "native SQL client receives diagnostics, allocation failures and interrupti
     query = false;
     try std.testing.expectError(error.Canceled, compiler.compileScalarControlled(a, "a + 1", .{}, control));
 }
+
+test "native SQL client frees overflow and partial syntax on every allocation failure" {
+    const Probe = struct {
+        fn compileWide(a: std.mem.Allocator) !void {
+            const expr = "amount * $1 + 2, ";
+            const four = expr ++ expr ++ expr ++ expr;
+            var text = ("SELECT " ++ four ++ four ++ four ++ four ++ "id FROM records WHERE status = 'open'").*;
+            var wide = try compiler.compile(a, &text, .{});
+            defer wide.deinit();
+            @memset(&text, 'x');
+            try std.testing.expectEqual(17, wide.statement.select.columns.len);
+            try std.testing.expectEqualStrings("records", wide.statement.select.table.?.table);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.compileWide, .{});
+}

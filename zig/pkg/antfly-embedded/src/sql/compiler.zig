@@ -532,19 +532,11 @@ pub fn compileScalar(allocator: std.mem.Allocator, sql: []const u8, limits: Limi
     return compileScalarControlled(allocator, sql, limits, null);
 }
 
-/// Reserve a first block only on the native path, where growing an arena
-/// calls out through the client allocator. Releasing its latest allocation
-/// rewinds the arena cursor without discarding the block. Do this before
-/// creating any persistent syntax and never retain scratch or token storage.
-fn reserveSyntax(arena: *std.heap.ArenaAllocator, tokens: []const lexer.Token, scalar: bool) Error!void {
-    const root = @import("root");
-    if (comptime !@hasDecl(root, "reserve_sql_syntax") or !root.reserve_sql_syntax) return;
-    if (tokens.len < 3 or (!scalar and !tokens[0].isKeyword(.select))) return;
-    const bytes: usize = if (tokens.len > 12) 2048 else 768;
-    const allocator = arena.allocator();
-    const block = allocator.rawAlloc(bytes, .@"8", @returnAddress()) orelse return error.OutOfMemory;
-    allocator.rawFree(block[0..bytes], .@"8", @returnAddress());
-}
+const SyntaxBuffer = if (@hasDecl(@import("root"), "SqlSyntaxBuffer")) @import("root").SqlSyntaxBuffer else struct {
+    fn init(_: *@This(), arena: *std.heap.ArenaAllocator, _: []const lexer.Token, _: bool) Error!std.mem.Allocator {
+        return arena.allocator();
+    }
+};
 
 pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, control: ?WorkControl) Error!CompiledScalar {
     if (comptime native_compile.enabled) {
@@ -554,7 +546,7 @@ pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, li
     if (sql.len > limits.max_bytes) return error.SqlLimitExceeded;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
-    var inline_tokens: [32]lexer.Token = undefined;
+    var inline_tokens: [40]lexer.Token = undefined;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const lexed = lexer.tokenizeScratch(&scratch, &inline_tokens, sql, limits.max_tokens, control) catch |err| switch (err) {
@@ -568,8 +560,8 @@ pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, li
         .diagnostic => |failure| return lexicalError(failure.kind),
     };
     var diagnostic: Diagnostic = .{};
-    try reserveSyntax(&arena, tokens, true);
-    var parser: Parser = .{ .alloc = arena.allocator(), .tokens = tokens, .source = sql, .limits = limits, .diagnostic = &diagnostic, .control = control };
+    var buffer: SyntaxBuffer = undefined;
+    var parser: Parser = .{ .alloc = try buffer.init(&arena, tokens, true), .tokens = tokens, .source = sql, .limits = limits, .diagnostic = &diagnostic, .control = control };
     const expression = try parser.scalar(0, 0);
     if (parser.pos != tokens.len) return error.InvalidSqlSyntax;
     try parser.checkScalarDepth(expression, 0);
@@ -590,10 +582,9 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
     // Token buffers and decoded lexer strings are preparation scratch. Cached
     // plans retain only semantic data, not comments/source text/token capacity.
-    var inline_tokens: [32]lexer.Token = undefined;
+    var inline_tokens: [40]lexer.Token = undefined;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const result = lexer.tokenizeScratch(&scratch, &inline_tokens, sql, limits.max_tokens, control) catch |err| switch (err) {
@@ -613,8 +604,8 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
         },
     };
     if (tokens.len > limits.max_tokens) return error.SqlLimitExceeded;
-    try reserveSyntax(&arena, tokens, false);
-    var parser: Parser = .{ .alloc = alloc, .tokens = tokens, .source = sql, .limits = limits, .diagnostic = diagnostic, .control = control };
+    var buffer: SyntaxBuffer = undefined;
+    var parser: Parser = .{ .alloc = try buffer.init(&arena, tokens, false), .tokens = tokens, .source = sql, .limits = limits, .diagnostic = diagnostic, .control = control };
     const statement = parser.statement() catch |err| {
         // An unsupported table producer must not hide a definite grammar
         // error later in its arguments. Keep this bounded, allocation-free
