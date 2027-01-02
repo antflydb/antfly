@@ -32099,7 +32099,12 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     // other than the generic kernel, which recomputes every score for each
     // output channel (an E2B image at 1,098 tokens, 9,882 patches: 190 s on
     // a GB10).
-    if (!planned_f16 and (cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) or seq_len > 8192) and seq_len >= 512) {
+    // EmbeddingGemma 2's planned tower keeps F32 operands, as its reference
+    // does: the vendor score and value products over 3,136 patches, not the
+    // one-row-per-CTA kernel below.
+    const f32_tiled = cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) or
+        (!allow_planned_f16 and self.capability_profile == .embedding_gemma2);
+    if (!planned_f16 and (f32_tiled or seq_len > 8192) and seq_len >= 512) {
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, video_batch_after_first, false)) |result| return result;
     }
     // Reuse the full-precision encoder kernel's warp-reduced scores. The
