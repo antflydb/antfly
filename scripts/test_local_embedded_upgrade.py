@@ -183,3 +183,28 @@ def test_qualification_runs_on_the_archive_architecture_and_preserves_evidence()
     assert "scripts/ci/qualify_embedded_upgrade.py" in job
     assert "id-token: write" not in job
     assert "container:" not in job and "docker" not in job
+
+
+def test_native_upgrade_uses_controller_policy_before_candidate_checkout():
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/qualify-release-archives.yml").read_text()
+    plan = workflow.split("\n  plan:\n", 1)[1].split("\n  archives:\n", 1)[0]
+    job = workflow.split("\n  embedded-upgrade:\n", 1)[1]
+    assert plan.index("ref: ${{ github.workflow_sha }}") < plan.index(
+        "uses: ./.github/actions/load-toolchain-policy"
+    )
+    assert "python_build: ${{ steps.toolchain.outputs.python_build }}" in plan
+    assert "PYTHON_BUILD: ${{ needs.plan.outputs.python_build }}" in job
+    assert "uses: ./" not in job
+    checkout = job.index("uses: actions/checkout@")
+    assert job.index("enable-cache: false") < job.index("uv python install") < checkout
+    assert job.index("gh release download") < checkout
+    assert job.index("sudo apt-get install") < checkout
+    assert job.count("uses: actions/checkout@") == 1
+    assert "ref: ${{ inputs.source_commit }}" in job[checkout:]
+    assert "persist-credentials: false" in job[checkout:]
+    assert job.index('test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"') < job.index(
+        "uv sync"
+    )
+    assert "PYTHON: ${{ steps.runtime.outputs.python }}" in job
+    assert '--no-install-project --python "$PYTHON"' in job
