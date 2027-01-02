@@ -284,7 +284,10 @@ pub const Owner = struct {
             if (metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch {};
         };
         for (self.frozen[0..self.initialized_frozen]) |entry| if (entry.tensor) |tensor| self.cb.free(tensor);
-        if (self.plan) |plan| plan.destroy();
+        if (self.plan) |plan| {
+            if (plan_mod.stats_requested()) plan_mod.printProfile(plan, @intCast(@max(plan.stats.forwards, 1)));
+            plan.destroy();
+        }
         const scratch = self.metadata.allocator();
         self.names.deinit(scratch);
         for (self.selected[0..self.initialized_selected]) |entry| {

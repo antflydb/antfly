@@ -1914,6 +1914,8 @@ pub fn build(b: *std.Build) void {
             // One trainer alone, for a timing build.
             if (std.mem.eql(u8, name, "train-decider"))
                 b.step("install-train-decider", "Install the Decider CUDA trainer alone").dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+            if (std.mem.eql(u8, name, "train-gliner25"))
+                b.step("install-train-gliner25", "Install the GLiNER2.5 trainer alone").dependOn(&b.addInstallArtifact(command.executable, .{}).step);
         }
     }
     _ = finetune_workflows.register(finetune_ctx);
